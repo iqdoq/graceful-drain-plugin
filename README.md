@@ -1,0 +1,94 @@
+# Graceful Drain
+
+A Jenkins plugin that lets running builds and Pipelines finish before an automated controller
+restart (for example a container image update), and keeps waiting queue items across the restart.
+
+## Why
+
+The usual way to drain a controller is quiet-down ("Prepare for shutdown"). Quiet-down stops new
+builds, but `workflow-cps` also **pauses every running Pipeline** while Jenkins is quieting down
+(`Pausing (Preparing for shutdown)`). A Pipeline that still has a `node` block, a `sleep` or a
+downstream build ahead therefore never finishes, and a helper waiting for "no builds running" waits
+until its timeout.
+
+This plugin blocks new builds through a `QueueTaskDispatcher` instead, and enters quiet-down only
+once nothing runs any more.
+
+| | quiet-down | [Lenient Shutdown](https://plugins.jenkins.io/lenient-shutdown/) | Graceful Drain |
+|---|---|---|---|
+| Running Pipelines keep going | no | yes | yes |
+| Downstream builds of running builds | no | yes | yes |
+| Queue kept blocked across the restart | no | no | yes (`hold`) |
+| Driven by a host helper without an API token | no | no (CLI) | yes (request file) |
+
+## How it works
+
+The plugin is inactive until a request file is configured:
+
+```
+-Dio.jenkins.plugins.gracefuldrain.GracefulDrain.requestFile=/run/jenkins-maintenance/request
+-Dio.jenkins.plugins.gracefuldrain.GracefulDrain.stateDir=/var/lib/jenkins-maintenance   # optional
+```
+
+The directory of the request file must exist when Jenkins starts, otherwise startup fails: a
+configured but unreadable maintenance channel must not let a held queue start. Mount it read-only
+into the controller; only the host helper writes the file. `stateDir` defaults to
+`$JENKINS_HOME/graceful-drain`; its parent must exist. The plugin creates it, or tightens an existing
+one, to mode `0700` and refuses a symbolic link. At every start it deletes all acknowledgements in it,
+so an acknowledgement always belongs to the running controller. A helper that reads them from
+outside must run as the controller's user or as root; a directory shared through a group is
+tightened as well and locks such a helper out.
+
+The helper writes one line, `<phase> <uuid> <expiry-epoch-seconds>`, replacing the file atomically
+(write a temporary file, then rename it). The request must be a plain file, not a symbolic link.
+The plugin polls it every two seconds and acknowledges each phase:
+
+| Phase | Effect | Acknowledgement |
+|---|---|---|
+| `drain` | new top-level builds wait; no quiet-down | `<stateDir>/<uuid>-drain` (queue item ids) |
+| `quiet` | additionally quiet-down — request it once nothing runs | quiet-down reason `Graceful drain <uuid>` (`/api/json?tree=quietDownReason`) |
+| `snapshot` | saves the queue right before the controller stops | `<uuid>-snapshot` (item ids) and `<uuid>-snapshot.xml` (`queue.xml`) |
+| `hold` | after the restart: queue stays blocked until the request is removed; never expires | `<uuid>-hold`, once the queue has been loaded |
+
+Removing the request file, or an expired `drain`/`quiet`/`snapshot` request, releases everything:
+blocking stops, the plugin's own quiet-down is cancelled and the acknowledgements are deleted. An
+invalid request (wrong format, larger than 128 bytes, not a plain file) keeps the current state —
+it neither starts nor stops blocking — and is logged once. **At startup an invalid request stops
+Jenkins from starting**, because a held queue must not start by accident. A quiet-down someone set by hand before a request
+arrives takes precedence: the plugin then neither blocks nor touches it until a new uuid arrives.
+
+A typical helper: write `drain`, wait for its acknowledgement, wait until no build runs, write
+`quiet`, wait for the reason, write `snapshot`, stop the controller, update it, write `hold` before
+the start, wait for `<uuid>-hold`, check the queue, remove the request.
+
+### What still runs during a drain
+
+- sub-tasks of a running build (`node` blocks, matrix configurations);
+- builds whose direct upstream build is still running (`build job: …`). A build started during the
+  drain has passed the same check, so chains work as long as each upstream is still running; a
+  downstream build triggered with `wait: false` by a build that has since finished waits.
+
+Everything else waits with the reason *Waiting for a controller restart: new builds start
+afterwards*, including folder and multibranch scans.
+
+## Security notes
+
+- Builds that run on the built-in node can write wherever the controller process can, including
+  `stateDir`, and could fake an acknowledgement. A helper should treat acknowledgements as hints and
+  verify the real state through the API (as the quiet-down reason check does). Better: give the
+  built-in node no executors.
+- A running build can trigger any number of downstream builds, deep or wide, and so stretch a
+  drain; the helper's own timeout bounds it.
+- Whoever can write the request file can stop new builds and, with an invalid request, prevent the
+  controller from starting. Only the helper should be able to write it.
+
+## Development
+
+```
+mvn verify            # unit and JenkinsRule tests, SpotBugs
+mvn hpi:run           # local controller with the plugin
+```
+
+## License
+
+[MIT](LICENSE)

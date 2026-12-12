@@ -1,0 +1,4 @@
+<?jelly escape-by-default='true'?>
+<div>
+  Lets running builds and pipelines finish before a controller restart, without quiet-down pausing them, and keeps the queue across the restart.
+</div>
