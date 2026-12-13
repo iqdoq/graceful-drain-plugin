@@ -66,6 +66,10 @@ class GracefulDrainTest {
         requestPhase(phase, Instant.now().getEpochSecond() + 3600);
     }
 
+    private static String slashes(Path file) {
+        return file.toString().replace('\\', '/');
+    }
+
     private static void awaitFile(Path file) throws InterruptedException {
         for (int i = 0; i < 600 && !Files.exists(file); i++) Thread.sleep(100);
         assertTrue(Files.exists(file), "missing " + file);
@@ -78,8 +82,11 @@ class GracefulDrainTest {
         FreeStyleProject downstream = j.createFreeStyleProject("downstream");
         FreeStyleProject other = j.createFreeStyleProject("other");
         WorkflowJob pipeline = j.createProject(WorkflowJob.class, "pipeline");
+        // Pipeline steps instead of sh, so that the test also runs on Windows.
         pipeline.setDefinition(new CpsFlowDefinition(
-                "node { sh 'touch \"" + started + "\"; while [ ! -e \"" + proceed + "\" ]; do sleep 1; done' }\n"
+                "node { writeFile file: '" + slashes(started) + "', text: ''\n"
+                        + "waitUntil(initialRecurrencePeriod: 500, quiet: true) { fileExists '" + slashes(proceed)
+                        + "' } }\n"
                         + "sleep 3\n"
                         + "node { echo 'second node' }\n"
                         + "build job: 'downstream', wait: true\n",
