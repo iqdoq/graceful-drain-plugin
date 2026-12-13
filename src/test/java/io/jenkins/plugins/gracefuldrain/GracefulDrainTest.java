@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import hudson.model.Cause;
 import hudson.model.FreeStyleBuild;
@@ -132,7 +133,9 @@ class GracefulDrainTest {
         downstream.scheduleBuild2(0, new Cause.UpstreamCause(finished));
         j.jenkins.getQueue().maintain();
         assertNull(downstream.getLastBuild());
-        assertSame(DrainDispatcher.BLOCKED, j.jenkins.getQueue().getItem(downstream).getCauseOfBlockage());
+        assertSame(
+                DrainDispatcher.BLOCKED,
+                j.jenkins.getQueue().getItem(downstream).getCauseOfBlockage());
     }
 
     @Test
@@ -156,8 +159,10 @@ class GracefulDrainTest {
 
     @Test
     void stateDirIsTightenedAndMustBeADirectory() throws Exception {
+        assumeTrue(tmp.getFileSystem().supportedFileAttributeViews().contains("posix"), "POSIX file system");
         Path loose = tmp.resolve("loose");
-        Files.createDirectory(loose, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwxr-xr-x")));
+        Files.createDirectory(
+                loose, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwxr-xr-x")));
         new GracefulDrain(request, loose).prepareStateDir();
         assertEquals("rwx------", PosixFilePermissions.toString(Files.getPosixFilePermissions(loose)));
         assertEquals("rwx------", PosixFilePermissions.toString(Files.getPosixFilePermissions(state)));
@@ -170,19 +175,30 @@ class GracefulDrainTest {
     @Test
     void removeAcknowledgementsKeepsForeignFiles() throws Exception {
         String old = UUID.randomUUID().toString();
-        for (String name : new String[] {old + "-drain", old + "-snapshot", old + "-snapshot.xml", old + "-hold", ".ids-1.tmp", ".queue-2.tmp", "notes"}) {
+        for (String name : new String[] {
+            old + "-drain",
+            old + "-snapshot",
+            old + "-snapshot.xml",
+            old + "-hold",
+            ".ids-1.tmp",
+            ".queue-2.tmp",
+            "notes"
+        }) {
             Files.writeString(state.resolve(name), "x");
         }
         drain.removeAcknowledgements();
         try (var files = Files.list(state)) {
-            assertEquals(java.util.List.of("notes"), files.map(f -> f.getFileName().toString()).toList());
+            assertEquals(
+                    java.util.List.of("notes"),
+                    files.map(f -> f.getFileName().toString()).toList());
         }
     }
 
     @Test
     void oversizedOrIrregularRequestFailsClosed() throws Exception {
         requestPhase("drain");
-        Files.writeString(request, "drain " + id + " " + (Instant.now().getEpochSecond() + 3600) + " ".repeat(200) + "x\n");
+        Files.writeString(
+                request, "drain " + id + " " + (Instant.now().getEpochSecond() + 3600) + " ".repeat(200) + "x\n");
         assertThrows(IOException.class, drain::synchronize);
         drain.synchronize();
         Files.delete(request);

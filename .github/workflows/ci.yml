@@ -1,0 +1,52 @@
+# Build and test on every push and pull request while the plugin is hosted outside the Jenkins
+# project. Once it is hosted by jenkinsci, ci.jenkins.io runs the Jenkinsfile instead.
+---
+name: CI
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.os }} / JDK ${{ matrix.java }}
+    strategy:
+      fail-fast: false
+      # Same platforms as the Jenkinsfile.
+      matrix:
+        include:
+          - os: ubuntu-latest
+            java: 25
+          - os: windows-latest
+            java: 21
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history for the incrementals version (-Dset.changelist) once releases are built.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+      - name: Build, test, SpotBugs, Spotless
+        run: mvn -B -ntp -Penable-jacoco verify
+      - name: Keep test reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports-${{ matrix.os }}-${{ matrix.java }}
+          path: target/surefire-reports/
+          retention-days: 14

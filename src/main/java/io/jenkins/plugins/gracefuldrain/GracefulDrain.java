@@ -118,15 +118,20 @@ public final class GracefulDrain {
         // Acknowledgements of an earlier controller run are stale: they must never stand for this one.
         drain.removeAcknowledgements();
         drain.synchronize();
-        Timer.get().scheduleWithFixedDelay(() -> {
-            try {
-                drain.synchronize();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            } catch (IOException | RuntimeException e) {
-                LOGGER.log(Level.WARNING, "Could not process the graceful drain request", e);
-            }
-        }, 2, 2, TimeUnit.SECONDS);
+        Timer.get()
+                .scheduleWithFixedDelay(
+                        () -> {
+                            try {
+                                drain.synchronize();
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            } catch (IOException | RuntimeException e) {
+                                LOGGER.log(Level.WARNING, "Could not process the graceful drain request", e);
+                            }
+                        },
+                        2,
+                        2,
+                        TimeUnit.SECONDS);
     }
 
     /** Creates the state directory, or tightens an existing one, so that only the controller can use it. */
@@ -144,7 +149,8 @@ public final class GracefulDrain {
             }
         }
         if (posix) {
-            Files.getFileAttributeView(stateDir, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS).setPermissions(OWNER_ONLY);
+            Files.getFileAttributeView(stateDir, PosixFileAttributeView.class, LinkOption.NOFOLLOW_LINKS)
+                    .setPermissions(OWNER_ONLY);
         }
     }
 
@@ -163,7 +169,8 @@ public final class GracefulDrain {
     private String readRequest() throws IOException {
         if (!Files.exists(request, LinkOption.NOFOLLOW_LINKS)) return null;
         // No symbolic links: the helper replaces a plain file atomically.
-        if (!Files.isRegularFile(request, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Graceful drain request is not a regular file");
+        if (!Files.isRegularFile(request, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Graceful drain request is not a regular file");
         try (InputStream input = Files.newInputStream(request)) {
             byte[] data = input.readNBytes(MAX_REQUEST_BYTES + 1);
             if (data.length > MAX_REQUEST_BYTES) throw new IOException("Graceful drain request too large");
@@ -199,14 +206,16 @@ public final class GracefulDrain {
                 lastInvalid = null;
                 phase = m.group(1);
                 String id = m.group(2);
-                if (!phase.equals("hold") && Long.parseLong(m.group(3)) <= Instant.now().getEpochSecond()) {
+                if (!phase.equals("hold")
+                        && Long.parseLong(m.group(3)) <= Instant.now().getEpochSecond()) {
                     release(j);
                     return;
                 }
                 if (!id.equals(lastId)) {
                     lastId = id;
                     // A manual quiet-down takes precedence: neither block nor take it over.
-                    foreignQuiet = j.isQuietingDown() && (ownReason == null || !ownReason.equals(j.getQuietDownReason()));
+                    foreignQuiet =
+                            j.isQuietingDown() && (ownReason == null || !ownReason.equals(j.getQuietDownReason()));
                 }
                 if (foreignQuiet) return;
                 startBlocking();
@@ -242,19 +251,25 @@ public final class GracefulDrain {
                     j.getQueue().save();
                     Path xml = Files.createTempFile(stateDir, ".queue-", ".tmp");
                     try {
-                        try (InputStream input = Files.newInputStream(j.getRootDir().toPath().resolve("queue.xml"));
+                        try (InputStream input = Files.newInputStream(
+                                        j.getRootDir().toPath().resolve("queue.xml"));
                                 OutputStream out = Files.newOutputStream(xml)) {
                             byte[] data = input.readNBytes(MAX_QUEUE_BYTES + 1);
                             if (data.length > MAX_QUEUE_BYTES) throw new IOException("Queue file too large");
                             out.write(data);
                         }
-                        Files.move(xml, stateDir.resolve(key + ".xml"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                        Files.move(
+                                xml,
+                                stateDir.resolve(key + ".xml"),
+                                StandardCopyOption.ATOMIC_MOVE,
+                                StandardCopyOption.REPLACE_EXISTING);
                     } finally {
                         Files.deleteIfExists(xml);
                     }
                 }
                 StringBuilder ids = new StringBuilder();
-                for (Queue.Item item : j.getQueue().getItems()) ids.append(item.getId()).append('\n');
+                for (Queue.Item item : j.getQueue().getItems())
+                    ids.append(item.getId()).append('\n');
                 Path tmp = Files.createTempFile(stateDir, ".ids-", ".tmp");
                 try {
                     Files.writeString(tmp, ids.toString());

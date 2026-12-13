@@ -1,0 +1,52 @@
+name: '🐛 Bug report'
+description: Something does not work as described
+labels:
+  - bug
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never report security issues in a public issue.** See [SECURITY.md](../blob/main/SECURITY.md).
+
+  - type: input
+    attributes:
+      label: Versions
+      description: Jenkins core, this plugin, Java
+      placeholder: 'Jenkins 2.568.3, graceful-drain 12.v…, Java 21'
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: Request file and phase
+      description: The request line, the system properties set, and which acknowledgements appeared in the state directory.
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: Reproduction steps
+      description: Jobs involved (Pipeline, freestyle, downstream builds), what was running, what the helper wrote and when.
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: Expected and actual result
+    validations:
+      required: true
+
+  - type: textarea
+    attributes:
+      label: Controller log
+      description: Lines from `io.jenkins.plugins.gracefuldrain`, with confidential data removed.
+      render: text
+
+  - type: textarea
+    attributes:
+      label: AI assistance
+      description: Was this report written or analysed with an AI tool? Name it, and confirm that you reproduced the problem yourself.

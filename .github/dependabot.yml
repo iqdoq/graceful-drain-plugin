@@ -1,0 +1,25 @@
+version: 2
+updates:
+  - package-ecosystem: maven
+    directory: /
+    schedule:
+      interval: weekly
+    # New releases wait a week before they are proposed.
+    cooldown:
+      default-days: 7
+    groups:
+      jenkins:
+        patterns:
+          - org.jenkins-ci.plugins:plugin
+          - io.jenkins.tools.bom:*
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # New releases wait a week before they are proposed.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns:
+          - '*'

@@ -31,7 +31,8 @@ class HoldAcrossRestartTest {
 
     @BeforeEach
     void configure() {
-        System.setProperty(GracefulDrain.REQUEST_PROPERTY, tmp.resolve("request").toString());
+        System.setProperty(
+                GracefulDrain.REQUEST_PROPERTY, tmp.resolve("request").toString());
         System.setProperty(GracefulDrain.STATE_PROPERTY, tmp.resolve("state").toString());
     }
 

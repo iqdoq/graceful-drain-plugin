@@ -19,7 +19,7 @@ once nothing runs any more.
 | Running Pipelines keep going | no | yes | yes |
 | Downstream builds of running builds | no | yes | yes |
 | Queue kept blocked across the restart | no | no | yes (`hold`) |
-| Driven by a host helper without an API token | no | no (CLI) | yes (request file) |
+| Driven by a host helper without an API token | no | no (web UI or CLI) | yes (request file) |
 
 ## How it works
 
@@ -85,9 +85,19 @@ afterwards*, including folder and multibranch scans.
 ## Development
 
 ```
-mvn verify            # unit and JenkinsRule tests, SpotBugs
+mvn verify            # JenkinsRule tests, SpotBugs, Spotless check
+mvn spotless:apply    # format the code
 mvn hpi:run           # local controller with the plugin
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md); contributions made with AI tools must be marked as such.
+Security problems: [SECURITY.md](SECURITY.md).
+
+Pull requests and pushes to `main` are built on Linux and Windows (GitHub Actions `CI`) and checked
+by the Jenkins security scan (CodeQL); pull requests also by the dependency review, which covers the
+declared Maven dependencies and the GitHub Actions. OpenSSF Scorecard rates `main` weekly, and
+Dependabot keeps dependencies and actions current. The `Jenkinsfile` and the incrementals setup in `.mvn/` are for
+ci.jenkins.io once the Jenkins project hosts the plugin.
 
 ## License
 
