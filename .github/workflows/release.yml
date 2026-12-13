@@ -1,6 +1,7 @@
 # Release on demand only: a maintainer starts it with "Run workflow" on main. Merging a pull request
 # never releases. The version is the incrementals one (<commit count>.v<commit hash>), the tag has
-# the same name, and the release carries the .hpi, its SHA-256 and a build provenance attestation.
+# the same name, and the release carries the .hpi, its SHA-256 and a build provenance attestation
+# (also as a sigstore bundle file).
 # The build runs without write rights; only the release job, bound to the environment "release"
 # (deployments from main only), may create the tag and attest.
 ---
@@ -94,8 +95,16 @@ jobs:
           test "$(ls)" = "$(printf '%s\n' "graceful-drain-$VERSION.hpi" "graceful-drain-$VERSION.hpi.sha256")"
           sha256sum -c "graceful-drain-$VERSION.hpi.sha256"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        id: attest
         with:
           subject-path: dist/*.hpi
+      # The bundle as a release file lets consumers verify offline, without a GitHub login:
+      # gh attestation verify <hpi> --bundle <hpi>.sigstore.json --repo ... --signer-workflow ...
+      - name: Add the attestation bundle
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: cp "$BUNDLE" "dist/graceful-drain-$VERSION.hpi.sigstore.json"
       - name: Create tag and release
         env:
           GH_TOKEN: ${{ github.token }}
