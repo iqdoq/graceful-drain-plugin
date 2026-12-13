@@ -37,7 +37,9 @@ jobs:
         id: version
         run: |
           version="$(mvn -B -ntp -q -Dset.changelist help:evaluate -Dexpression=project.version -DforceStdout)"
-          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.v[0-9a-f]{12}$'; then
+          # <commit count>.v<12-digit hash>; the hash may carry "_" (JEP-229 escaping).
+          hash="$(printf '%s' "${version#*.v}" | tr -d _)"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.v[0-9a-f_]+$' || [ "${#hash}" -ne 12 ]; then
             echo "::error::unexpected version '$version'"
             exit 1
           fi
@@ -80,7 +82,8 @@ jobs:
         env:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.v[0-9a-f]{12}$'; then
+          hash="$(printf '%s' "${VERSION#*.v}" | tr -d _)"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.v[0-9a-f_]+$' || [ "${#hash}" -ne 12 ]; then
             echo "::error::unexpected version '$VERSION'"
             exit 1
           fi
