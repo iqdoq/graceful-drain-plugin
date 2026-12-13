@@ -16,7 +16,7 @@ mvn hpi:run             # local controller with the plugin
 
 `mvn verify` must pass before you open a pull request; CI runs the same build on Linux and Windows.
 A local build is versioned `999999-SNAPSHOT (private-<commit>-<your login name>)`; do not hand such
-an `.hpi` to others. Releases are built by CI.
+an `.hpi` to others. Releases are built by CI only.
 Every pull request is also checked by the Jenkins security scan (CodeQL) and by the GitHub
 dependency review, which fails on a newly added dependency or action with a known vulnerability.
 
@@ -76,3 +76,19 @@ described in [SECURITY.md](SECURITY.md), never in a public issue.
 ## License
 
 By contributing you agree that your contribution is licensed under the [MIT License](LICENSE).
+
+## Releases
+
+A maintainer releases when it suits, never automatically on a merge: **Actions → Release → Run
+workflow** on `main`. The workflow builds and tests the current `main`, names the version after it
+(`<commit count>.v<commit hash>`, e.g. `5.vd873cc072266`), and creates a tag and a GitHub release of
+that name with the `.hpi`, its SHA-256 and a build provenance attestation. Releases cannot be changed
+once published. A tag alone proves nothing; check a downloaded `.hpi` with
+
+```
+gh attestation verify graceful-drain-<version>.hpi --repo iqdoq/graceful-drain-plugin \
+  --signer-workflow iqdoq/graceful-drain-plugin/.github/workflows/release.yml --source-ref refs/heads/main
+```
+
+The release notes are generated from the pull request titles, grouped by label
+(`.github/release.yml`); label a pull request `skip-changelog` to leave it out.
