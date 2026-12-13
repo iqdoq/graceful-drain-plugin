@@ -1,4 +1,4 @@
-package io.jenkins.plugins.gracefuldrain;
+package com.iqdoq.jenkins.plugins.gracefuldrain;
 
 import edu.umd.cs.findbugs.annotations.CheckForNull;
 import edu.umd.cs.findbugs.annotations.NonNull;

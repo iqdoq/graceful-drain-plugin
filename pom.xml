@@ -9,7 +9,8 @@
     <relativePath />
   </parent>
 
-  <groupId>io.jenkins.plugins</groupId>
+  <!-- Becomes io.jenkins.plugins only if the Jenkins project hosts the plugin; the Java package stays. -->
+  <groupId>com.iqdoq.jenkins.plugins</groupId>
   <artifactId>graceful-drain</artifactId>
   <version>${changelist}</version>
   <packaging>hpi</packaging>

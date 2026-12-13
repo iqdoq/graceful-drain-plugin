@@ -43,7 +43,7 @@ body:
   - type: textarea
     attributes:
       label: Controller log
-      description: Lines from `io.jenkins.plugins.gracefuldrain`, with confidential data removed.
+      description: Lines from `com.iqdoq.jenkins.plugins.gracefuldrain`, with confidential data removed.
       render: text
 
   - type: textarea

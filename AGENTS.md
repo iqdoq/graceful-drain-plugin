@@ -40,9 +40,12 @@ JDK 21 or newer. Do not skip tests, SpotBugs or Spotless to get a green build.
 - **What may run during a drain** is exactly: sub-tasks of a running build, sub-tasks without an
   owner run (matrix configurations), and builds whose direct upstream build is still running.
   Widening this needs a negative test showing what still waits.
-- **The protocol is a public interface.** The request format, phase names, acknowledgement file names
-  and the quiet-down reason prefix are used by helpers outside this repository; change them only in
-  a compatible way and update the README in the same change.
+- **The protocol is a public interface.** The system property and logger names (derived from the
+  Java package `com.iqdoq.jenkins.plugins.gracefuldrain`, which therefore never moves; if the Jenkins
+  project ever hosts the plugin, only the Maven groupId changes to `io.jenkins.plugins`), the request
+  format, phase names, acknowledgement file names and the quiet-down reason prefix are used by
+  deployments and helpers outside this repository; change them only in a compatible way and update
+  the README in the same change.
 - No network access, no new runtime dependencies without a reason in the pull request.
 
 ## Tests

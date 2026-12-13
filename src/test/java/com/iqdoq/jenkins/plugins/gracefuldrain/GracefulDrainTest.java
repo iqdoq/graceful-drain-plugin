@@ -1,4 +1,4 @@
-package io.jenkins.plugins.gracefuldrain;
+package com.iqdoq.jenkins.plugins.gracefuldrain;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;

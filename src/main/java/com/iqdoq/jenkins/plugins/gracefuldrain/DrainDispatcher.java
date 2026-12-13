@@ -1,4 +1,4 @@
-package io.jenkins.plugins.gracefuldrain;
+package com.iqdoq.jenkins.plugins.gracefuldrain;
 
 import hudson.Extension;
 import hudson.model.Cause;

@@ -26,8 +26,8 @@ once nothing runs any more.
 The plugin is inactive until a request file is configured:
 
 ```
--Dio.jenkins.plugins.gracefuldrain.GracefulDrain.requestFile=/run/jenkins-maintenance/request
--Dio.jenkins.plugins.gracefuldrain.GracefulDrain.stateDir=/var/lib/jenkins-maintenance   # optional
+-Dcom.iqdoq.jenkins.plugins.gracefuldrain.GracefulDrain.requestFile=/run/jenkins-maintenance/request
+-Dcom.iqdoq.jenkins.plugins.gracefuldrain.GracefulDrain.stateDir=/var/lib/jenkins-maintenance   # optional
 ```
 
 The directory of the request file must exist when Jenkins starts, otherwise startup fails: a
