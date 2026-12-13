@@ -90,5 +90,7 @@ gh attestation verify graceful-drain-<version>.hpi --repo iqdoq/graceful-drain-p
   --signer-workflow iqdoq/graceful-drain-plugin/.github/workflows/release.yml --source-ref refs/heads/main
 ```
 
+Without a GitHub login, add `--bundle graceful-drain-<version>.hpi.sigstore.json` (a file of the release).
+
 The release notes are generated from the pull request titles, grouped by label
 (`.github/release.yml`); label a pull request `skip-changelog` to leave it out.
