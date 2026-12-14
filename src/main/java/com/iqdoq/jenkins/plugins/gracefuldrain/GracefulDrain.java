@@ -39,7 +39,8 @@ import org.kohsuke.accmod.restrictions.NoExternalUse;
 /**
  * Follows a maintenance request written by a host-side helper and acknowledges each phase.
  *
- * <p>The request file holds one line {@code <phase> <uuid> <expiry-epoch-seconds>}:
+ * <p>The request file holds one line {@code <phase> <uuid> <expiry-epoch-seconds> [<deadline-epoch-seconds>]};
+ * the optional deadline is when running builds have to be finished, shown in a {@code drain}:
  *
  * <ul>
  *   <li>{@code drain} blocks new top-level builds (see {@link DrainDispatcher}) without quiet-down, so
@@ -61,7 +62,8 @@ public final class GracefulDrain {
     static final String STATE_PROPERTY = GracefulDrain.class.getName() + ".stateDir";
     static final String REASON_PREFIX = "Graceful drain ";
 
-    private static final Pattern FORMAT = Pattern.compile("(drain|quiet|snapshot|hold) ([a-f0-9-]{36}) ([0-9]{1,12})");
+    private static final Pattern FORMAT =
+            Pattern.compile("(drain|quiet|snapshot|hold) ([a-f0-9-]{36}) ([0-9]{1,12})(?: ([0-9]{1,12}))?");
     private static final Pattern ACKNOWLEDGEMENT =
             Pattern.compile("[a-f0-9-]{36}-(drain|snapshot|hold)(\\.xml)?|\\.(ids|queue)-.*\\.tmp");
     private static final int MAX_QUEUE_BYTES = 32 * 1024 * 1024;
@@ -71,9 +73,23 @@ public final class GracefulDrain {
 
     private static final AtomicBoolean BLOCKING = new AtomicBoolean();
 
+    /**
+     * What the banner and the queue show; {@code null} while no request of this plugin is in force.
+     * {@code afterRestart}: this controller saw the request first as {@code hold}, so it is the new one;
+     * the helper writes {@code hold} already before it stops the old controller.
+     */
+    record Announcement(
+            @NonNull String phase,
+            @NonNull String reason,
+            @CheckForNull Long deadline,
+            boolean afterRestart) {}
+
+    private static volatile Announcement announcement;
+
     private final Path request;
     private final Path stateDir;
     private String lastId;
+    private String firstPhase;
     private String ownReason;
     private String published;
     private boolean foreignQuiet;
@@ -88,12 +104,19 @@ public final class GracefulDrain {
         return BLOCKING.get();
     }
 
-    private static void startBlocking() {
+    private static void startBlocking(@NonNull Announcement current) {
         BLOCKING.set(true);
+        announcement = current;
     }
 
     private static void stopBlocking() {
         BLOCKING.set(false);
+        announcement = null;
+    }
+
+    @CheckForNull
+    static Announcement announcement() {
+        return announcement;
     }
 
     // Before job configuration, queue restore and job triggers, so that a held queue never starts.
@@ -213,12 +236,18 @@ public final class GracefulDrain {
                 }
                 if (!id.equals(lastId)) {
                     lastId = id;
+                    firstPhase = phase;
                     // A manual quiet-down takes precedence: neither block nor take it over.
                     foreignQuiet =
                             j.isQuietingDown() && (ownReason == null || !ownReason.equals(j.getQuietDownReason()));
                 }
                 if (foreignQuiet) return;
-                startBlocking();
+                String deadline = m.group(4);
+                startBlocking(new Announcement(
+                        phase,
+                        REASON_PREFIX + id,
+                        deadline == null ? null : Long.valueOf(deadline),
+                        firstPhase.equals("hold")));
                 // Quiet-down only once the helper has seen that nothing runs any more.
                 if (!phase.equals("drain")) {
                     if (ownReason == null && !j.isQuietingDown()) {
