@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import hudson.Functions;
 import hudson.model.FreeStyleProject;
 import hudson.model.Queue;
+import hudson.model.User;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
@@ -220,6 +221,9 @@ class DrainBannerTest {
                     wc.loadWebResponse(wc.addCrumb(new WebRequest(url, HttpMethod.POST)))
                             .getStatusCode());
             wc.login("operator");
+            User operator = User.getById("operator", true);
+            assertNotNull(operator);
+            operator.setFullName("Test Operator & Team");
             assertEquals(405, wc.loadWebResponse(new WebRequest(url)).getStatusCode());
             assertEquals(
                     403,
@@ -229,6 +233,11 @@ class DrainBannerTest {
                     204,
                     wc.loadWebResponse(wc.addCrumb(new WebRequest(url, HttpMethod.POST)))
                             .getStatusCode());
+            HtmlPage page = wc.getPage(j.getURL());
+            String message = page.getElementById("shutdown-msg").getTextContent();
+            assertTrue(message.contains("Test Operator & Team"), message);
+            assertFalse(message.contains("operator"), message);
+            assertFalse(banner("de").contains("Test Operator & Team"));
             assertFalse(banner("de").contains("operator"));
             assertTrue(banner("de").contains("pausiert bis"));
             assertFalse(GracefulDrain.isBlocking());

@@ -127,8 +127,9 @@ Upgrade the plugin before enabling `--allow-pause` on the helper. It implies
 Older helpers never enable the controls. With Overall/Manage, use **Delay by 1 h** to let
 new builds start or extend the pause by one hour, up to the original deadline. **Resume**
 immediately blocks new builds again. Running builds can finish. The banner shows the pause
-deadline and, to managers, who paused. Both actions require a POST with Jenkins CSRF protection
-and log the acting account. No action is available during quiet, snapshot or hold.
+deadline. Managers also see the full name from the Jenkins profile of the person who paused
+the drain, or the account ID if no profile exists. Both actions require a POST with Jenkins
+CSRF protection and log the account ID. No action is available during quiet, snapshot or hold.
 
 Before unblocking, the plugin invalidates `<uuid>-drain` and publishes `<uuid>-pause`
 containing `<uuid> <until-epoch-seconds>`. Only a matching, unexpired marker counts.
