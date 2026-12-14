@@ -18,7 +18,9 @@ Settings in state.json, written by the test:
   xml_doctype    snapshot.xml carries a DOCTYPE
   xml_extra      snapshot.xml holds an item the snapshot acknowledgement does not list
   api_hide       after the restart the API no longer shows the first item, the acknowledgements do
+  old_plugin     rejects a request with the deadline field, like plugin versions before it
   fail_stop, fail_start, fail_recover
+The fourth field of a drain request is logged as "deadline <epoch>".
 """
 import json
 import os
@@ -40,8 +42,17 @@ def save():
 def request():
     if not request_file.is_file() or request_file.is_symlink():
         return None
-    m = re.fullmatch(r"(drain|quiet|snapshot|hold) ([0-9a-f-]{36}) ([0-9]+)\n", request_file.read_text())
-    return m.groups() if m else ("invalid", "", "")
+    deadline = "" if state.get("old_plugin") else r"(?: ([0-9]+))?"
+    m = re.fullmatch(r"(drain|quiet|snapshot|hold) ([0-9a-f-]{36}) ([0-9]+)" + deadline + r"\n",
+                     request_file.read_text())
+    if not m:
+        return ("invalid", "", "")
+    if m.group(1) == "drain" and m.lastindex == 4 and m.group(4):
+        entry = "deadline " + m.group(4)
+        if entry not in state["log"]:
+            state["log"].append(entry)
+            save()
+    return m.groups()[:3]
 
 
 def queue():
