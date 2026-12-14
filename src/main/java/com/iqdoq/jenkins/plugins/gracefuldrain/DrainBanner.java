@@ -35,7 +35,7 @@ public final class DrainBanner extends PageDecorator {
         GracefulDrain.Pause pause = GracefulDrain.pause();
         if (pause != null && a.phase().equals("drain"))
             return Jenkins.get().hasPermission(Jenkins.MANAGE)
-                    ? Messages.Banner_paused(formatDeadline(pause.until()), pause.user())
+                    ? Messages.Banner_paused(formatDeadline(pause.until()), pause.displayName())
                     : Messages.Banner_pausedPublic(formatDeadline(pause.until()));
         Long deadline = a.deadline();
         return switch (a.phase()) {

@@ -5,6 +5,7 @@ import edu.umd.cs.findbugs.annotations.NonNull;
 import hudson.init.InitMilestone;
 import hudson.init.Initializer;
 import hudson.model.Queue;
+import hudson.model.User;
 import hudson.security.ACL;
 import hudson.security.ACLContext;
 import java.io.IOException;
@@ -204,7 +205,7 @@ public final class GracefulDrain {
         }
     }
 
-    record Pause(long until, String user) {}
+    record Pause(long until, String displayName) {}
 
     private static final AtomicReference<GracefulDrain> CONTROLLER = new AtomicReference<>();
     private volatile Pause pause;
@@ -239,6 +240,9 @@ public final class GracefulDrain {
         } else {
             long until = Math.min(limit, Math.max(now, pause == null ? 0 : pause.until()) + 3600);
             if (until <= now || (pause != null && until <= pause.until())) return false;
+            // Resolve once, without creating an account. Keep the stable ID in the audit log.
+            User profile = User.getById(user, false);
+            String displayName = profile == null ? user : profile.getFullName();
             Path tmp = Files.createTempFile(stateDir, ".pause-", ".tmp");
             try {
                 Files.writeString(tmp, id + " " + until + "\n");
@@ -255,7 +259,7 @@ public final class GracefulDrain {
             } finally {
                 Files.deleteIfExists(tmp);
             }
-            pause = new Pause(until, user);
+            pause = new Pause(until, displayName);
             BLOCKING.set(false);
             Jenkins.get().getQueue().scheduleMaintenance();
         }
