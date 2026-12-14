@@ -3,6 +3,10 @@
   <j:set var="gracefulDrainMessage" value="${it.message}"/>
   <j:if test="${gracefulDrainMessage != null}">
     <meta name="graceful-drain-message" content="${gracefulDrainMessage}" data-reason="${it.reason}"/>
+    <j:if test="${it.actionId != null}">
+      <meta name="graceful-drain-action" content="${it.actionId}" data-url="${rootURL}/graceful-drain/change"
+            data-delay="${it.delayLabel}" data-resume="${it.resumeLabel}"/>
+    </j:if>
     <st:adjunct includes="com.iqdoq.jenkins.plugins.gracefuldrain.DrainBanner.banner"/>
   </j:if>
 </j:jelly>

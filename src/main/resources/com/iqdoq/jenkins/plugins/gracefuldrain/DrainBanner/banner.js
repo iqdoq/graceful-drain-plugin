@@ -18,5 +18,33 @@ document.addEventListener("DOMContentLoaded", function () {
   banner.id = "shutdown-msg";
   banner.className = "graceful-drain-msg";
   banner.textContent = text;
+  var action = document.querySelector('meta[name="graceful-drain-action"]');
+  if (action) {
+    ["delay", "resume"].forEach(function (operation) {
+      var label = action.getAttribute("data-" + operation);
+      if (!label) return;
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "jenkins-button";
+      button.textContent = label;
+      button.addEventListener("click", function () {
+        button.disabled = true;
+        fetch(action.getAttribute("data-url"), {
+            method: "POST",
+            headers: crumb.wrap({}),
+            body: new URLSearchParams({id: action.getAttribute("content"), operation: operation})
+        }).then(function (response) {
+          if (response.ok || response.status === 409) window.location.reload();
+          else window.alert(response.statusText);
+        }).catch(function (error) {
+          window.alert(error.message);
+        }).finally(function () {
+          button.disabled = false;
+        });
+      });
+      banner.appendChild(document.createTextNode(" "));
+      banner.appendChild(button);
+    });
+  }
   panel.insertBefore(banner, panel.firstChild);
 });

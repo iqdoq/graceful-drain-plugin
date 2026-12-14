@@ -70,6 +70,37 @@ t_without_switch_old_plugin() {
 }
 check 'without --announce-deadline: restart on a plugin without the deadline field' t_without_switch_old_plugin
 
+t_paused() {
+    setup "$1"
+    restart --allow-pause --busy-timeout 16
+    ((status == 0)) && logged "$2" && [[ $(state restarted) == true ]]
+}
+check 'resume after extension' t_paused '{"pauses":[3600,7200]}' 'pause 7200'
+check 'expired pause waits for fresh drain' t_paused '{"pauses":[-1],"delay_ack":2}' 'pause -1'
+
+t_late_ack() {
+    setup
+    restart --allow-pause --busy-timeout 20 --ack-timeout 3 --read-ack "sleep 2; $fake ack \"\$1\""
+    ((status == 1)) && ! request_kept && ! logged stop && grep -q 'drain acknowledgement' "$FAKE_DIR/out"
+}
+check 'marker and drain share the initial ack timeout' t_late_ack
+
+t_slow_pause() {
+    setup
+    local start=$SECONDS
+    restart --allow-pause --busy-timeout 3 --ack-timeout 20 --read-ack 'sleep 15'
+    ((status == 1 && SECONDS - start < 12)) && ! request_kept && ! logged stop
+}
+check 'slow pause probe cannot consume the full ack timeout' t_slow_pause
+
+t_pause_timeout() {
+    setup "$1"
+    restart --allow-pause --busy-timeout 3
+    ((status == 1)) && ! request_kept && ! logged stop
+}
+check 'pause consumes busy timeout' t_pause_timeout '{"pauses":[3600,3600,3600,3600]}'
+check 'resume without new drain never stops' t_pause_timeout '{"pauses":[3600],"no_ack":"drain"}'
+
 t_announce_deadline() {
     local before after announced
     setup '{"busy_polls": 1}'
