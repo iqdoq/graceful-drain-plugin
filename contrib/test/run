@@ -1,0 +1,321 @@
+#!/bin/bash
+# Tests graceful-drain-restart against fake-jenkins: the normal restart and every way it must fail
+# closed. Needs Linux (flock, GNU mv) and python3. Usage: contrib/test/run
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+helper=$here/../graceful-drain-restart
+fake=$here/fake-jenkins
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+mkdir "$tmp/bin"
+ln -s "$fake" "$tmp/bin/curl"
+export PATH="$tmp/bin:$PATH"
+passed=0 failed=0
+
+# setup '<json settings>': a fresh fake controller with three waiting queue items.
+setup() {
+    export FAKE_DIR=$tmp/case
+    rm -rf -- "$FAKE_DIR"
+    mkdir -m 0755 "$FAKE_DIR" "$FAKE_DIR/maintenance" "$FAKE_DIR/work" "$FAKE_DIR/tmp"
+    python3 -I -c 'import json, sys
+s = {"queue": [11, 12, 13], "running": True}
+s.update(json.loads(sys.argv[1]))
+print(json.dumps(s))' "${1:-{\}}" > "$FAKE_DIR/state.json"
+}
+
+# restart [extra options]: runs the helper with short timeouts; output in $FAKE_DIR/out.
+restart() {
+    status=0
+    "$helper" --url https://jenkins.invalid/jenkins --request "$FAKE_DIR/maintenance/request" \
+        --read-ack "$fake ack \"\$1\"" --stop "$fake stop" --start "$fake start" \
+        --work-dir "$FAKE_DIR/work" --busy-timeout 8 --ack-timeout 4 --start-timeout 8 --poll 1 \
+        "$@" > "$FAKE_DIR/out" 2>&1 || status=$?
+}
+
+state() { python3 -I -c 'import json, sys; v = json.load(open(sys.argv[1])).get(sys.argv[2]); print(json.dumps(v))' "$FAKE_DIR/state.json" "$1"; }
+logged() { python3 -I -c 'import json, sys; sys.exit(sys.argv[2] not in json.load(open(sys.argv[1])).get("log", []))' "$FAKE_DIR/state.json" "$1"; }
+request_kept() { [[ -e $FAKE_DIR/maintenance/request ]]; }
+
+check() {
+    local name=$1
+    shift
+    if "$@"; then
+        passed=$((passed + 1))
+        printf 'ok    %s\n' "$name"
+    else
+        failed=$((failed + 1))
+        printf 'FAIL  %s\n' "$name"
+        sed 's/^/      /' "$FAKE_DIR/out"
+    fi
+}
+
+t_normal() {
+    setup '{"busy_polls": 2}'
+    restart
+    ((status == 0)) && ! request_kept && [[ $(state restarted) == true ]] && ! logged start-without-hold &&
+        grep -qx 12 "$FAKE_DIR/work/hold-ids" && grep -q 'restart complete' "$FAKE_DIR/out"
+}
+check 'restart with running builds' t_normal
+
+t_own_work_dir_removed() {
+    setup
+    status=0
+    TMPDIR=$FAKE_DIR/tmp "$helper" --url https://jenkins.invalid --request "$FAKE_DIR/maintenance/request" \
+        --read-ack "$fake ack \"\$1\"" --stop "$fake stop" --start "$fake start" --ack-timeout 4 --poll 1 \
+        > "$FAKE_DIR/out" 2>&1 || status=$?
+    ((status == 0)) && [[ $(state restarted) == true ]] && [[ -z $(ls -A "$FAKE_DIR/tmp") ]]
+}
+check 'restart with a temporary work directory, removed afterwards' t_own_work_dir_removed
+
+t_manual_quiet() {
+    setup '{"manual": true}'
+    restart
+    ((status == 1)) && ! request_kept && [[ $(state restarted) == null ]] && grep -q 'set by hand' "$FAKE_DIR/out"
+}
+check 'quiet-down set by hand: no restart' t_manual_quiet
+
+t_stale_quiet_ends() {
+    setup '{"stale_polls": 2}'
+    restart
+    ((status == 0)) && [[ $(state restarted) == true ]]
+}
+check 'quiet-down of an earlier request ends: restart' t_stale_quiet_ends
+
+t_stale_quiet_stays() {
+    setup '{"stale_polls": 1000}'
+    restart
+    ((status == 1)) && [[ $(state restarted) == null ]]
+}
+check 'quiet-down of an earlier request stays: no restart' t_stale_quiet_stays
+
+leftover() {
+    setup
+    printf '%s 1e0f5c1a-9d5b-4c1e-8f3a-2b6c7d8e9f01 %s\n' "$1" "$2" > "$FAKE_DIR/maintenance/request"
+    shift 2
+    restart "$@"
+}
+t_leftover_removed() { leftover "$@" && ((status == 0)) && ! request_kept && grep -q 'request of an earlier run' "$FAKE_DIR/out"; }
+t_leftover_refused() {
+    leftover "$@" && ((status == 1)) && request_kept && grep -q 'still in force' "$FAKE_DIR/out" &&
+        [[ $(state restarted) == null ]] && grep -q 1e0f5c1a "$FAKE_DIR/maintenance/request"
+}
+check 'expired drain request of an earlier run is removed' t_leftover_removed drain 1
+check 'unexpired drain request of an earlier run: refused' t_leftover_refused drain $(( $(date +%s) + 3600 ))
+check 'hold request of an earlier run: refused' t_leftover_refused hold 0
+check 'hold request of an earlier run with --discard-leftover: removed' t_leftover_removed hold 0 --discard-leftover
+
+t_leftover_fifo() {
+    setup
+    mkfifo "$FAKE_DIR/maintenance/request"
+    timeout 20 "$helper" --url https://jenkins.invalid --request "$FAKE_DIR/maintenance/request" \
+        --read-ack "$fake ack \"\$1\"" --stop "$fake stop" --start "$fake start" > "$FAKE_DIR/out" 2>&1 && status=0 || status=$?
+    ((status == 1)) && grep -q 'not a regular file' "$FAKE_DIR/out"
+}
+check 'request left as a FIFO: refused without reading it' t_leftover_fifo
+
+t_leftover_link() {
+    setup
+    echo secret > "$FAKE_DIR/target"
+    ln -s "$FAKE_DIR/target" "$FAKE_DIR/maintenance/request"
+    restart
+    ((status == 0)) && [[ -f $FAKE_DIR/target ]] && ! grep -q secret "$FAKE_DIR/out"
+}
+check 'request left as a symbolic link is removed unread' t_leftover_link
+
+t_no_ack() {
+    local which=$1
+    setup "{\"no_ack\": \"$which\"}"
+    restart
+    ((status == 1)) && ! request_kept && [[ $(state restarted) == null ]] && ! logged stop
+}
+check 'no drain acknowledgement: no stop, queue released' t_no_ack drain
+check 'no snapshot acknowledgement: no stop, queue released' t_no_ack snapshot
+check 'no hold acknowledgement before the stop: no stop' t_no_ack hold
+
+t_bad_ack() {
+    setup '{"bad_ack": "snapshot"}'
+    restart
+    ((status == 1)) && ! request_kept && ! logged stop && grep -q 'no valid queue ids' "$FAKE_DIR/out"
+}
+check 'invalid snapshot acknowledgement: no stop' t_bad_ack
+
+t_no_hold_after() {
+    setup '{"no_ack": "hold-after"}'
+    restart
+    ((status == 3)) && request_kept && grep -q '^hold ' "$FAKE_DIR/maintenance/request"
+}
+check 'new controller does not acknowledge hold: queue stays held' t_no_hold_after
+
+t_lost_item() {
+    setup '{"lose_item": true}'
+    restart "$@"
+}
+t_lost_hold() { t_lost_item && ((status == 3)) && request_kept && grep -q 'missing after the restart: 11' "$FAKE_DIR/out"; }
+t_lost_release() { t_lost_item --on-missing release && ((status == 5)) && ! request_kept && grep -q 'queue released' "$FAKE_DIR/out"; }
+check 'queue item lost: queue stays held' t_lost_hold
+check 'queue item lost with --on-missing release: released, still fails' t_lost_release
+
+t_busy_timeout() {
+    setup '{"busy_polls": 1000}'
+    restart --busy-timeout 3
+    ((status == 1)) && ! request_kept && ! logged stop && grep -q 'still running' "$FAKE_DIR/out"
+}
+check 'builds do not finish: no stop, queue released' t_busy_timeout
+
+t_rebusy() {
+    setup '{"rebusy": true}'
+    restart
+    ((status == 1)) && ! request_kept && ! logged stop
+}
+check 'build starts during quiet-down: no stop' t_rebusy
+
+t_idle_hook() {
+    setup
+    restart --idle-check 'exit 1'
+    ((status == 1)) && ! logged stop
+}
+check 'extra idle check reports a build: no stop' t_idle_hook
+
+t_hook_fails() {
+    local hook=$1 recover=$2 want=$3 lose=${4:-false}
+    setup "{\"fail_$hook\": true, \"fail_recover\": $([[ $recover == broken ]] && echo true || echo false), \"lose_item\": $lose}"
+    if [[ $recover == none ]]; then restart; else restart --recover "$fake recover"; fi
+    ((status == want)) || return 1
+    if ((want == 3)); then request_kept; else [[ ! -e $FAKE_DIR/maintenance/request ]]; fi
+}
+check 'stop fails, no recover hook: queue stays held' t_hook_fails stop none 3
+check 'stop fails, recovered: queue compared and released' t_hook_fails stop ok 4
+check 'start fails, recovered: queue compared and released' t_hook_fails start ok 4
+check 'start fails, recovery fails: queue stays held' t_hook_fails start broken 3
+check 'start fails, recovered controller lost an item: queue stays held' t_hook_fails start ok 3 true
+
+t_api_only() {
+    setup '{"api_hide": true}'
+    restart
+    ((status == 3)) && request_kept && grep -q 'missing after the restart: 11' "$FAKE_DIR/out"
+}
+check 'item missing only in the API (acknowledgement looks complete): queue stays held' t_api_only
+
+t_xml_extra() {
+    setup '{"xml_extra": true}'
+    restart
+    ((status == 1)) && ! request_kept && ! logged stop
+}
+check 'queue.xml holds an unacknowledged item: no stop' t_xml_extra
+
+t_early_start() {
+    setup '{"starting_polls": 3, "lose_item": true}'
+    restart
+    ((status == 3)) && request_kept && grep -q 'missing after the restart: 11' "$FAKE_DIR/out"
+}
+check 'start hook returns before Jenkins is up: old acknowledgement not taken' t_early_start
+
+t_early_start_ok() {
+    setup '{"starting_polls": 3}'
+    restart
+    ((status == 0)) && ! request_kept
+}
+check 'start hook returns before Jenkins is up: restart completes' t_early_start_ok
+
+t_huge_ack() {
+    setup '{"huge_ack": "drain"}'
+    restart
+    ((status == 1)) && ! request_kept && grep -q 'larger than' "$FAKE_DIR/out" && ! logged stop
+}
+check 'oversized acknowledgement: refused, no stop' t_huge_ack
+
+t_doctype() {
+    setup '{"xml_doctype": true}'
+    restart
+    ((status == 1)) && ! request_kept && ! logged stop
+}
+check 'queue.xml with a DOCTYPE: refused, no stop' t_doctype
+
+t_idle_hook_broken() {
+    setup
+    restart --idle-check 'exit 127'
+    ((status == 1)) && grep -q 'idle check failed' "$FAKE_DIR/out" && ! logged stop
+}
+check 'extra idle check fails: run fails at once' t_idle_hook_broken
+
+t_dir_writable() {
+    setup
+    chmod 0775 "$FAKE_DIR/maintenance"
+    restart
+    ((status == 1)) && grep -q 'writable by group or others' "$FAKE_DIR/out" && [[ $(state restarted) == null ]]
+}
+check 'request directory writable by group: refused' t_dir_writable
+
+t_lock_link() {
+    setup
+    ln -s "$FAKE_DIR/elsewhere" "$FAKE_DIR/maintenance/request.lock"
+    restart
+    ((status == 1)) && [[ ! -e $FAKE_DIR/elsewhere ]] && grep -q 'not a regular file' "$FAKE_DIR/out"
+}
+check 'lock file planted as a symbolic link: refused' t_lock_link
+
+t_http() {
+    setup
+    status=0
+    "$helper" --url http://jenkins.invalid --request "$FAKE_DIR/maintenance/request" \
+        --read-ack x --stop x --start x > "$FAKE_DIR/out" 2>&1 || status=$?
+    ((status == 2))
+}
+check 'plain http is refused' t_http
+
+# signal <state> <stop hook> <seconds>: runs the helper in the background and sends SIGTERM.
+signal() {
+    setup "$1"
+    "$helper" --url https://jenkins.invalid --request "$FAKE_DIR/maintenance/request" \
+        --read-ack "$fake ack \"\$1\"" --stop "$2" --start "$fake start" \
+        --work-dir "$FAKE_DIR/work" --busy-timeout 30 --ack-timeout 4 --poll 1 > "$FAKE_DIR/out" 2>&1 &
+    local pid=$!
+    sleep "$3"
+    kill -TERM "$pid"
+    status=0
+    wait "$pid" || status=$?
+}
+t_term_drain() { signal '{"busy_polls": 1000}' "$fake stop" 4 && ((status == 143)) && ! request_kept && ! logged stop; }
+check 'SIGTERM during the drain: queue released' t_term_drain
+t_term_stop() {
+    signal '{}' "$fake stop; sleep 4" 4 && ((status == 143)) && request_kept &&
+        grep -q '^hold ' "$FAKE_DIR/maintenance/request" && [[ $(state restarted) == null ]]
+}
+check 'SIGTERM during the stop: queue stays held' t_term_stop
+t_term_started() {
+    signal '{"starting_polls": 1000}' "$fake stop" 6 && ((status == 143)) && request_kept && [[ $(state restarted) == true ]]
+}
+check 'SIGTERM while waiting for the new controller: queue stays held' t_term_started
+
+t_bad_number() {
+    setup
+    restart "$1" "$2"
+    ((status == 2)) && [[ ! -e $FAKE_DIR/pwned ]] && [[ $(state restarted) == null ]]
+}
+check 'expression as a timeout is refused' t_bad_number --busy-timeout "a[\$(touch $tmp/case/pwned)]"
+check 'zero poll interval is refused' t_bad_number --poll 0
+check 'negative timeout is refused' t_bad_number --ack-timeout -5
+check 'unknown --on-missing is refused' t_bad_number --on-missing ignore
+check 'poll interval above 300 s is refused' t_bad_number --poll 301
+check 'credentials in the URL are refused' t_bad_number --url https://user:token@jenkins.invalid
+
+t_locked() {
+    setup
+    exec 8>>"$FAKE_DIR/maintenance/request.lock"
+    flock -n 8
+    restart
+    exec 8>&-
+    ((status == 1)) && grep -q 'another run' "$FAKE_DIR/out" && [[ $(state restarted) == null ]]
+}
+check 'parallel run is refused' t_locked
+
+t_missing_option() {
+    setup
+    status=0
+    "$helper" --url https://jenkins.invalid --request "$FAKE_DIR/maintenance/request" > "$FAKE_DIR/out" 2>&1 || status=$?
+    ((status == 2)) && grep -q -- '--read-ack is required' "$FAKE_DIR/out"
+}
+check 'missing hook is refused' t_missing_option
+
+printf '\n%d passed, %d failed\n' "$passed" "$failed"
+((failed == 0))

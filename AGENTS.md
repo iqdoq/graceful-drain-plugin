@@ -3,6 +3,8 @@
 Jenkins plugin; the README is the specification. CONTRIBUTING.md applies to agents too.
 
 - Gate: `mvn verify` (JDK 21+). Run `mvn spotless:apply` before committing; never skip checks.
+  For `contrib/`: `shellcheck contrib/graceful-drain-restart contrib/test/run` and `contrib/test/run`
+  (Linux; on other systems in a container).
 - Fail closed: a bad request or state directory keeps the current state, and at startup stops
   Jenkins (`fatal = true`).
 - Each dispatcher change needs a test that the build runs and one that everything else waits.

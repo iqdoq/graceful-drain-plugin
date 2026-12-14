@@ -1,0 +1,451 @@
+#!/bin/bash
+# graceful-drain-restart -- restart a Jenkins controller through the graceful-drain protocol.
+#
+# Runs the host side of the protocol described in the plugin README ("How it works") and leaves
+# only stopping and starting the controller to the caller:
+#
+#   drain -> wait until no build runs -> quiet -> snapshot -> hold
+#   -> stop hook -> start hook -> new controller up in this request's quiet-down
+#   -> hold acknowledged -> queue compared -> request removed -> quiet-down released
+#
+# Every step fails closed. Before the stop hook, a failure (or SIGINT/SIGTERM/SIGHUP) removes the
+# request, which releases the queue of the running controller. From the stop hook on the request
+# stays (hold): whatever controller starts next keeps its queue blocked until someone checks it.
+# If the stop or start hook fails and a --recover hook brings the previous controller back, its
+# queue is compared like after a normal start and released only if nothing is missing. A later
+# run refuses to start while a hold is left (see --discard-leftover).
+#
+# hold is written while the old controller still runs and never expires: if the helper is killed
+# without running its traps (SIGKILL, host crash) between that and the stop, the running
+# controller keeps its queue blocked until the request is removed by hand.
+#
+# Both the running and the new controller must have the plugin with requestFile configured.
+# Introducing the plugin or removing it again is the caller's business.
+#
+# Usage:
+#   graceful-drain-restart --url URL --request FILE --read-ack CMD --stop CMD --start CMD [options]
+#
+# Required:
+#   --url URL            controller base URL (https, no credentials in it); the API must be
+#                        readable without login (Overall/Read for anonymous) or through
+#                        $HOME/.netrc (under sudo: the target user's home)
+#   --request FILE       the request file the controller reads (system property requestFile).
+#                        Its directory must belong to the user running this helper and must not
+#                        be writable by group or others.
+#   --read-ack CMD       prints the acknowledgement named by $1 from the plugin's stateDir to
+#                        stdout. Exit 1 only while it does not exist; any other non-zero exit
+#                        means it cannot be read. The controller and builds on the built-in node
+#                        can write stateDir: read as the controller's user and regular files
+#                        only, avoid following symbolic links. Output is capped at 2 MiB (id
+#                        lists) and 32 MiB (queue.xml); each call is cut off after the
+#                        --ack-timeout. Example (inside the container):
+#                          docker compose exec -T jenkins sh -c 'f=/var/jenkins_home/graceful-drain/$1;
+#                            test -e "$f" || exit 1; test -f "$f" -a ! -L "$f" && cat -- "$f" || exit 3' sh "$1"
+#   --stop CMD           stops the controller; returns once it has exited
+#   --start CMD          starts the new controller. Checking that it really started (and not the
+#                        old container again) and that its log is clean belongs here.
+#
+# Options:
+#   --recover CMD        after a failed stop or start hook: brings the previous controller back
+#                        (its container or image, not the one the start hook just rejected)
+#                        and returns once it is up. Its queue is then compared and released.
+#   --idle-check CMD     extra test that no build runs, on top of the executors API:
+#                        exit 0 = idle, 1 = busy, anything else fails the run
+#   --work-dir DIR       keeps the queue snapshots here (default: a temporary directory, removed
+#                        unless the run failed after the stop); the hooks get it as
+#                        $GRACEFUL_DRAIN_DIR. Same ownership rule as the request directory.
+#   --lock FILE          lock against a parallel run (default: <request>.lock); same ownership
+#                        rule for its directory
+#   --on-missing hold|release
+#                        queue items lost across the restart: keep the queue held (default) or
+#                        release it and still fail
+#   --discard-leftover   remove a request left by an earlier run even if it is a hold or has not
+#                        expired yet -- only after someone checked that run's controller and queue
+#   --busy-timeout S     seconds to wait for running builds (default 3600)
+#   --ack-timeout S      seconds to wait for each acknowledgement (default 180)
+#   --start-timeout S    seconds to wait for the new controller after the start hook (default 600)
+#   --poll S             seconds between checks while builds run (default 10, at most 300)
+#
+# Hooks run as "bash -c CMD <hook name> ARGS...", so CMD may use "$1"; exported shell functions
+# work. They get GRACEFUL_DRAIN_DIR, GRACEFUL_DRAIN_ID (the request uuid) and
+# GRACEFUL_DRAIN_REQUEST. Hook commands are code: never build them from untrusted input such as
+# CI variables; the numeric options are validated and safe to take from there.
+#
+# Files in the work directory: snapshot-ids (queue items acknowledged before the stop),
+# snapshot.xml (the queue.xml the plugin saved), persisted-ids (the items in it), api-snapshot-ids
+# (the items the API showed), hold-ids and api-hold-ids (the same after the restart). Jenkins does
+# not save items of transient tasks, so only the persisted acknowledged items have to come back;
+# the API comparison, which an acknowledgement cannot fake, still counts such an item as lost.
+#
+# Exit codes:
+#   0  restarted, queue compared and released
+#   1  failed before the stop; request removed, the old controller runs on, a later run may retry
+#   2  wrong usage, nothing done
+#   3  failed after the stop; hold kept: check the controller and the queue, then remove the request
+#   4  stop or start hook failed, previous controller recovered, queue compared and released
+#   5  restarted but queue items are missing; released because of --on-missing release
+#   129/130/143  killed by a signal; the log says whether the request was removed or kept
+#
+# Needs Linux, bash 4.4+, curl, flock, python3. https://github.com/iqdoq/graceful-drain-plugin, MIT.
+set -euo pipefail
+shopt -s inherit_errexit
+umask 077
+
+readonly PROGRAM=graceful-drain-restart
+readonly REASON_PREFIX='Graceful drain '
+readonly IDS_LIMIT=$((2 * 1024 * 1024)) XML_LIMIT=$((32 * 1024 * 1024))
+
+log() { printf '%s  %s\n' "$(date +%H:%M:%S)" "$*"; }
+usage() { printf '%s: %s\n' "$PROGRAM" "$*" >&2; exit 2; }
+fail() { printf '%s: ERROR: %s\n' "$PROGRAM" "$*" >&2; exit 1; }
+
+url='' request='' read_ack_cmd='' stop_cmd='' start_cmd='' recover_cmd='' idle_cmd=''
+work_dir='' lock_file='' on_missing=hold discard_leftover=0
+busy_timeout=3600 ack_timeout=180 start_timeout=600 poll=10
+while (($#)); do
+    if [[ $1 == --discard-leftover ]]; then
+        discard_leftover=1
+        shift
+        continue
+    fi
+    (($# >= 2)) || usage "$1 needs a value"
+    case $1 in
+        --url) url=$2 ;;
+        --request) request=$2 ;;
+        --read-ack) read_ack_cmd=$2 ;;
+        --stop) stop_cmd=$2 ;;
+        --start) start_cmd=$2 ;;
+        --recover) recover_cmd=$2 ;;
+        --idle-check) idle_cmd=$2 ;;
+        --work-dir) work_dir=$2 ;;
+        --lock) lock_file=$2 ;;
+        --on-missing) on_missing=$2 ;;
+        --busy-timeout) busy_timeout=$2 ;;
+        --ack-timeout) ack_timeout=$2 ;;
+        --start-timeout) start_timeout=$2 ;;
+        --poll) poll=$2 ;;
+        *) usage "unknown option $1" ;;
+    esac
+    shift 2
+done
+for v in url request read_ack_cmd stop_cmd start_cmd; do
+    [[ -n ${!v} ]] || usage "--$(tr _ - <<< "${v%_cmd}") is required"
+done
+[[ $url =~ ^https://[^[:space:]@]+$ ]] || usage "--url must be an https URL without credentials (use .netrc)"
+url=${url%/}
+[[ $request == /* && $request != */ ]] || usage "--request must be an absolute file path"
+[[ $on_missing == hold || $on_missing == release ]] || usage "--on-missing must be hold or release"
+# Arithmetic in bash evaluates variable contents as expressions (a[$(cmd)] would run cmd), so only
+# plain decimal numbers get that far.
+for v in busy_timeout ack_timeout start_timeout poll; do
+    [[ ${!v} =~ ^[1-9][0-9]{0,5}$ ]] || usage "--${v//_/-} must be a whole number of seconds (1-999999)"
+done
+((poll <= 300)) || usage "--poll must be at most 300 seconds"
+
+# A directory someone else can write lets them plant symbolic links for files this helper
+# writes, possibly as root.
+private_dir() {
+    [[ -d $1 && ! -L $1 ]] || fail "$1 is missing or a symbolic link"
+    [[ $(stat -c %u "$1") == "$EUID" ]] || fail "$1 does not belong to the user running $PROGRAM"
+    (($(stat -c %#a "$1") & 8#022)) && fail "$1 is writable by group or others"
+    return 0
+}
+request_dir=${request%/*}
+private_dir "$request_dir"
+lock_file=${lock_file:-$request.lock}
+[[ $lock_file == /* ]] || usage "--lock must be an absolute path"
+[[ ${lock_file%/*} == "$request_dir" ]] || private_dir "${lock_file%/*}"
+if [[ -L $lock_file ]] || { [[ -e $lock_file ]] && [[ ! -f $lock_file ]]; }; then
+    fail "$lock_file is not a regular file"
+fi
+exec 9>>"$lock_file"
+flock -n 9 || fail "another run holds $lock_file"
+
+own_work_dir=0
+if [[ -z $work_dir ]]; then
+    work_dir=$(mktemp -d)
+    own_work_dir=1
+else
+    private_dir "$work_dir"
+    rm -f -- "$work_dir"/{drain-ids,snapshot-ids,snapshot.xml,persisted-ids,api-snapshot-ids}
+    rm -f -- "$work_dir"/{hold-ids-before-stop,hold-ids,api-hold-ids,ack.raw}
+fi
+request_id=$(python3 -I -c 'import uuid; print(uuid.uuid4())')
+export GRACEFUL_DRAIN_DIR=$work_dir GRACEFUL_DRAIN_ID=$request_id GRACEFUL_DRAIN_REQUEST=$request
+
+# The lock descriptor stays here: a long-lived process started by a hook must not hold it.
+run_hook() {
+    local name=$1 cmd=$2
+    shift 2
+    bash -c "$cmd" "$name" "$@" 9>&-
+}
+# Same, cut off after $1 seconds (exit 124).
+run_hook_timed() {
+    local seconds=$1 name=$2 cmd=$3
+    shift 3
+    timeout "$seconds" bash -c "$cmd" "$name" "$@" 9>&-
+}
+
+api() {
+    curl --fail --silent --show-error --globoff --proto =https --max-time 15 --netrc-optional \
+        --retry 2 --retry-delay 2 --retry-all-errors "$url/$1"
+}
+
+# free | own | stale (the plugin's quiet-down of an earlier request) | foreign
+quiet_state() {
+    local json
+    json=$(api 'api/json?tree=quietingDown,quietDownReason') || return 1
+    python3 -I -c 'import json, sys
+d = json.load(sys.stdin)
+if type(d.get("quietingDown")) is not bool:
+    sys.exit(1)
+reason = d.get("quietDownReason") or ""
+if not d["quietingDown"]:
+    print("free")
+elif reason == sys.argv[1] + sys.argv[2]:
+    print("own")
+elif reason.startswith(sys.argv[1]):
+    print("stale")
+else:
+    print("foreign")' "$REASON_PREFIX" "$request_id" <<< "$json" 2>/dev/null
+}
+
+# Exit 0 when no build runs. A pipeline holds only a one-off executor between its node blocks,
+# which busyExecutors does not count, so every executor is checked. "idle" is visible to
+# anonymous readers, "currentExecutable" is not.
+builds_idle() {
+    local status=0 json
+    json=$(api 'computer/api/json?tree=busyExecutors,computer[executors[idle],oneOffExecutors[idle]]') ||
+        fail "executors not readable"
+    python3 -I -c 'import json, sys
+d = json.load(sys.stdin)
+if type(d.get("busyExecutors")) is not int or type(d.get("computer")) is not list:
+    sys.exit(2)
+busy = d["busyExecutors"] != 0 or any(
+    e.get("idle") is not True for c in d["computer"] for k in ("executors", "oneOffExecutors") for e in c.get(k) or [])
+sys.exit(1 if busy else 0)' <<< "$json" 2>/dev/null || status=$?
+    ((status == 0)) || { ((status == 1)) && return 1; fail "executors not readable"; }
+    [[ -n $idle_cmd ]] || return 0
+    run_hook idle-check "$idle_cmd" || status=$?
+    ((status <= 1)) || fail "idle check failed (exit $status)"
+    return "$status"
+}
+
+# Queue item ids visible through the API, one per line, sorted. Anonymous readers see only the
+# items of jobs they may read; the comparison covers those.
+api_queue_ids() {
+    local json
+    json=$(api 'queue/api/json?tree=items[id]') || fail "queue not readable"
+    python3 -I -c 'import json, sys
+items = json.load(sys.stdin)["items"]
+if any(type(i.get("id")) is not int or i["id"] <= 0 for i in items) or len({i["id"] for i in items}) != len(items):
+    sys.exit(1)
+for i in items:
+    print(i["id"])' <<< "$json" 2>/dev/null | LC_ALL=C sort > "$1" || fail "queue API answered in an unknown format"
+}
+
+publish() {
+    local phase=$1 expiry=$2 tmp
+    tmp=$(mktemp "$request_dir/.request.XXXXXXXX")
+    printf '%s %s %s\n' "$phase" "$request_id" "$expiry" > "$tmp"
+    chmod 0644 "$tmp"
+    mv -fT "$tmp" "$request"
+    log "request: $phase"
+}
+
+# Waits for the acknowledgement <uuid>-<suffix> and writes at most $4 bytes of it to $2. An
+# acknowledgement is only a hint (README, "Security notes"); the state is checked through the API.
+wait_ack() {
+    local suffix=$1 out=$2 timeout=$3 limit=$4 end status
+    end=$((SECONDS + timeout))
+    while :; do
+        run_hook_timed "$ack_timeout" read-ack "$read_ack_cmd" "$request_id-$suffix" | head -c $((limit + 1)) > "$out" &&
+            status=0 || status=${PIPESTATUS[0]}
+        (($(stat -c %s "$out") <= limit)) || fail "acknowledgement $suffix is larger than $limit bytes"
+        ((status == 0)) && return 0
+        ((status == 1)) || fail "acknowledgement $suffix not readable (exit $status)"
+        ((SECONDS < end)) || fail "no acknowledgement $suffix within ${timeout}s"
+        sleep 2
+    done
+}
+
+# Waits for an acknowledgement that lists queue item ids and writes them sorted to $2.
+wait_ids() {
+    wait_ack "$1" "$work_dir/ack.raw" "$3" "$IDS_LIMIT"
+    python3 -I -c 'import re, sys
+ids = sys.stdin.buffer.read().split()
+if any(not re.fullmatch(rb"[1-9][0-9]{0,18}", i) for i in ids) or len(set(ids)) != len(ids):
+    sys.exit(1)
+for i in ids:
+    print(i.decode())' < "$work_dir/ack.raw" | LC_ALL=C sort > "$2" || fail "acknowledgement $1 holds no valid queue ids"
+}
+
+# Waits until the quiet-down state is $1. With $3 = starting, an unreachable API (controller
+# still starting) is waited out instead of failing.
+wait_quiet() {
+    local want=$1 timeout=$2 mode=${3:-} end q
+    end=$((SECONDS + timeout))
+    while :; do
+        if [[ $mode == starting ]]; then q=$(quiet_state 2>/dev/null) || q=''; else q=$(quiet_state) || q=''; fi
+        if [[ -n $q ]]; then
+            [[ $q == "$want" ]] && return 0
+        elif [[ $mode == starting ]]; then
+            q=unreachable
+        else
+            fail "quiet-down state not readable"
+        fi
+        ((SECONDS < end)) || fail "quiet-down is '$q', expected '$want' within ${timeout}s"
+        sleep 2
+    done
+}
+
+# Ids in $1 that are missing from $2.
+missing_ids() { LC_ALL=C comm -23 "$1" "$2"; }
+
+# Stages: before-stop (a failure releases the queue), after-stop (a failure keeps the hold),
+# released (request removed; the exit code is set by whoever ended the run).
+stage=before-stop
+on_exit() {
+    local status=$?
+    trap - EXIT HUP INT TERM
+    case $stage in
+        before-stop)
+            ((status == 0)) || rm -f -- "$request"
+            ((own_work_dir == 0)) || rm -rf -- "$work_dir"
+            ((status == 0)) || log "request removed, the queue of the running controller is free again" >&2 ;;
+        after-stop)
+            log "request kept (hold): the queue stays blocked until it is checked; snapshots in $work_dir" >&2
+            ((status != 1)) || status=3 ;;
+        released)
+            ((status != 0 || own_work_dir == 0)) || rm -rf -- "$work_dir" ;;
+    esac
+    exit "$status"
+}
+
+# --- 0. Leftovers -----------------------------------------------------------------------------
+# The lock excludes a parallel run, so a request found here belongs to a run that died or failed.
+# An expired drain/quiet/snapshot no longer has any effect. A hold, or a request that has not
+# expired, means someone has to look first.
+if [[ -L $request ]]; then
+    log "removing the request of an earlier run (a symbolic link)"
+    rm -f -- "$request"
+elif [[ -e $request ]]; then
+    [[ -f $request ]] || fail "$request is not a regular file"
+    leftover=$(head -c 129 -- "$request")
+    if [[ $leftover =~ ^(drain|quiet|snapshot)\ [0-9a-f-]{36}\ ([0-9]{1,12})$ ]] &&
+        ((10#${BASH_REMATCH[2]} <= $(date +%s))); then
+        log "removing the expired request of an earlier run: $leftover"
+    elif ((discard_leftover)); then
+        log "discarding the request of an earlier run: $(tr -cd '[:alnum:] .-' <<< "${leftover:0:128}")"
+    else
+        fail "a request of an earlier run is still in force: $(tr -cd '[:alnum:] .-' <<< "${leftover:0:128}"); check that run's controller and queue, then remove it or use --discard-leftover"
+    fi
+    rm -f -- "$request"
+fi
+rm -f -- "$request_dir"/.request.*
+trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# A quiet-down set by hand takes precedence: the plugin would neither block nor acknowledge.
+end=$((SECONDS + ack_timeout))
+while :; do
+    q=$(quiet_state) || fail "quiet-down state not readable"
+    if [[ $q != stale ]] || ((SECONDS >= end)); then break; fi
+    sleep 2
+done
+[[ $q != stale ]] || fail "the quiet-down of an earlier request did not end within ${ack_timeout}s"
+[[ $q == free ]] || fail "Jenkins is quieting down (set by hand?); end that first"
+
+# --- 1. drain: new builds wait, running ones finish ---------------------------------------------
+# If the helper dies without running its traps, drain/quiet/snapshot expire and the plugin
+# releases the queue by itself.
+publish drain $(($(date +%s) + busy_timeout + poll + 2 * ack_timeout + 600))
+wait_ids drain "$work_dir/drain-ids" "$ack_timeout"
+log "new builds wait, running builds may finish (up to ${busy_timeout}s)"
+end=$((SECONDS + busy_timeout))
+next_report=$((SECONDS + 300))
+until builds_idle; do
+    q=$(quiet_state) || fail "quiet-down state not readable"
+    [[ $q == free ]] || fail "quiet-down changed during the drain ($q)"
+    ((SECONDS < end)) || fail "builds still running after ${busy_timeout}s; the next run tries again"
+    if ((SECONDS >= next_report)); then
+        log "builds still running, $(((end - SECONDS + 59) / 60)) minutes left"
+        next_report=$((SECONDS + 300))
+    fi
+    sleep "$poll"
+done
+log "no builds running"
+
+# --- 2. quiet, snapshot, hold -----------------------------------------------------------------
+expiry=$(($(date +%s) + 4 * ack_timeout + 600))
+publish quiet "$expiry"
+wait_quiet own "$ack_timeout"
+builds_idle || fail "a build started again during quiet-down"
+
+publish snapshot "$expiry"
+wait_ids snapshot "$work_dir/snapshot-ids" "$ack_timeout"
+wait_ack snapshot.xml "$work_dir/snapshot.xml" "$ack_timeout" "$XML_LIMIT"
+python3 -I -c 'import sys, xml.etree.ElementTree as ET
+data = open(sys.argv[1], "rb").read()
+data.decode("utf-8")
+if b"\0" in data or b"<!DOCTYPE" in data or b"<!ENTITY" in data:
+    sys.exit("queue.xml with a DOCTYPE, an ENTITY or not in UTF-8")
+root = ET.fromstring(data)
+items = root.find("items")
+if root.tag != "hudson.model.Queue_-State" or items is None:
+    sys.exit("unknown queue.xml format")
+ids = [item.findtext("id", "") for item in items]
+if len(set(ids)) != len(ids) or not set(ids) <= set(open(sys.argv[2]).read().split()):
+    sys.exit("queue.xml holds items that were not acknowledged")
+for i in ids:
+    print(i)' "$work_dir/snapshot.xml" "$work_dir/snapshot-ids" | LC_ALL=C sort > "$work_dir/persisted-ids" ||
+    fail "the saved queue does not match the snapshot acknowledgement"
+api_queue_ids "$work_dir/api-snapshot-ids"
+log "queue saved: $(grep -c . "$work_dir/persisted-ids" || true) item(s), $(grep -c . "$work_dir/snapshot-ids" || true) waiting"
+
+# hold before the stop: the controller that starts next keeps the queue blocked. hold never expires.
+publish hold 0
+wait_ids hold "$work_dir/hold-ids-before-stop" "$ack_timeout"
+[[ -z $(missing_ids "$work_dir/snapshot-ids" "$work_dir/hold-ids-before-stop") ]] ||
+    fail "queue items vanished between snapshot and hold"
+q=$(quiet_state) || fail "quiet-down state not readable"
+[[ $q == own ]] || fail "quiet-down changed before the stop ($q)"
+builds_idle || fail "a build runs before the stop"
+
+# --- 3. stop and start --------------------------------------------------------------------------
+stage=after-stop
+result=0
+log "stopping the controller"
+if ! run_hook stop "$stop_cmd" || { log "starting the controller"; ! run_hook start "$start_cmd"; }; then
+    [[ -n $recover_cmd ]] || fail "stop or start hook failed"
+    log "stop or start hook failed, recovering the previous controller" >&2
+    run_hook recover "$recover_cmd" || fail "stop or start hook failed, and so did the recover hook"
+    result=4
+fi
+
+# --- 4. check the queue, release ----------------------------------------------------------------
+# The API answers only once Jenkins is up; by then the plugin has deleted the acknowledgements of
+# the stopped controller, so the hold acknowledgement read next is the new one.
+wait_quiet own "$start_timeout" starting
+wait_ids hold "$work_dir/hold-ids" "$ack_timeout"
+api_queue_ids "$work_dir/api-hold-ids"
+lost=$({ missing_ids "$work_dir/persisted-ids" "$work_dir/hold-ids"
+         missing_ids "$work_dir/api-snapshot-ids" "$work_dir/api-hold-ids"; } | LC_ALL=C sort -u | tr '\n' ' ')
+if [[ -n $lost && $on_missing == hold ]]; then
+    fail "queue items missing after the restart: $lost"
+fi
+stage=released
+rm -f -- "$request"
+wait_quiet free "$ack_timeout"
+log "request removed, queue released"
+if [[ -n $lost ]]; then
+    printf '%s: ERROR: queue items missing after the restart (queue released): %s\n' "$PROGRAM" "$lost" >&2
+    exit 5
+fi
+if ((result == 4)); then
+    log "previous controller recovered, queue complete"
+    exit 4
+fi
+log "restart complete"
