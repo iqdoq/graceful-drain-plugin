@@ -46,6 +46,9 @@
 #                        old container again) and that its log is clean belongs here.
 #
 # Options:
+#   --read-queue CMD     runs the supplied Python parser ($1) as the controller user with the
+#                        saved XML on stdin. Print only queue IDs, one per line. Default: local
+#                        python3 -I -c "$1" for compatibility. Any error aborts before the stop.
 #   --recover CMD        after a failed stop or start hook: brings the previous controller back
 #                        (its container or image, not the one the start hook just rejected)
 #                        and returns once it is up. Its queue is then compared and released.
@@ -104,7 +107,9 @@ log() { printf '%s  %s\n' "$(date +%H:%M:%S)" "$*"; }
 usage() { printf '%s: %s\n' "$PROGRAM" "$*" >&2; exit 2; }
 fail() { printf '%s: ERROR: %s\n' "$PROGRAM" "$*" >&2; exit 1; }
 
-url='' request='' read_ack_cmd='' stop_cmd='' start_cmd='' recover_cmd='' idle_cmd=''
+# The hook shell expands its own positional arguments.
+# shellcheck disable=SC2016
+url='' request='' read_ack_cmd='' read_queue_cmd='python3 -I -c "$1"' stop_cmd='' start_cmd='' recover_cmd='' idle_cmd=''
 work_dir='' lock_file='' on_missing=hold discard_leftover=0 announce_deadline=0
 busy_timeout=3600 ack_timeout=180 start_timeout=600 poll=10
 while (($#)); do
@@ -116,6 +121,7 @@ while (($#)); do
     case $1 in
         --url) url=$2 ;;
         --request) request=$2 ;;
+        --read-queue) [[ -n $2 ]] || usage "empty queue hook"; read_queue_cmd=$2 ;;
         --read-ack) read_ack_cmd=$2 ;;
         --stop) stop_cmd=$2 ;;
         --start) start_cmd=$2 ;;
@@ -187,7 +193,7 @@ run_hook() {
 run_hook_timed() {
     local seconds=$1 name=$2 cmd=$3
     shift 3
-    timeout "$seconds" bash -c "$cmd" "$name" "$@" 9>&-
+    timeout --kill-after=2 "$seconds" bash -c "$cmd" "$name" "$@" 9>&-
 }
 
 api() {
@@ -277,6 +283,10 @@ wait_ack() {
 # Waits for an acknowledgement that lists queue item ids and writes them sorted to $2.
 wait_ids() {
     wait_ack "$1" "$work_dir/ack.raw" "$3" "$IDS_LIMIT"
+    validate_ids "$1" "$2"
+}
+
+validate_ids() {
     python3 -I -c 'import re, sys
 ids = sys.stdin.buffer.read().split()
 if any(not re.fullmatch(rb"[1-9][0-9]{0,18}", i) for i in ids) or len(set(ids)) != len(ids):
@@ -396,21 +406,30 @@ builds_idle || fail "a build started again during quiet-down"
 publish snapshot "$expiry"
 wait_ids snapshot "$work_dir/snapshot-ids" "$ack_timeout"
 wait_ack snapshot.xml "$work_dir/snapshot.xml" "$ack_timeout" "$XML_LIMIT"
-python3 -I -c 'import sys, xml.etree.ElementTree as ET
-data = open(sys.argv[1], "rb").read()
-data.decode("utf-8")
-if b"\0" in data or b"<!DOCTYPE" in data or b"<!ENTITY" in data:
-    sys.exit("queue.xml with a DOCTYPE, an ENTITY or not in UTF-8")
-root = ET.fromstring(data)
-items = root.find("items")
-if root.tag != "hudson.model.Queue_-State" or items is None:
+# Pass the same bounded bytes we keep for recovery. Never retry a failed hook locally.
+queue_parser='import re, sys, xml.etree.ElementTree as ET
+data = sys.stdin.buffer.read(32 * 1024 * 1024 + 1)
+if len(data) > 32 * 1024 * 1024 or b"\0" in data or b"<!DOCTYPE" in data or b"<!ENTITY" in data:
+    sys.exit("invalid queue.xml")
+root = ET.fromstring(data.decode("utf-8"))
+if root.tag != "hudson.model.Queue_-State" or len(root.findall("items")) != 1:
     sys.exit("unknown queue.xml format")
-ids = [item.findtext("id", "") for item in items]
-if len(set(ids)) != len(ids) or not set(ids) <= set(open(sys.argv[2]).read().split()):
-    sys.exit("queue.xml holds items that were not acknowledged")
-for i in ids:
-    print(i)' "$work_dir/snapshot.xml" "$work_dir/snapshot-ids" | LC_ALL=C sort > "$work_dir/persisted-ids" ||
-    fail "the saved queue does not match the snapshot acknowledgement"
+ids = []
+for item in root.find("items"):
+    value = item.findtext("id", "")
+    if len(item.findall("id")) != 1 or not re.fullmatch("[1-9][0-9]{0,18}", value):
+        sys.exit("invalid queue id")
+    ids.append(value)
+if len(set(ids)) != len(ids):
+    sys.exit("duplicate queue id")
+for value in ids:
+    print(value)'
+run_hook_timed "$ack_timeout" read-queue "$read_queue_cmd" "$queue_parser" < "$work_dir/snapshot.xml" |
+    head -c $((IDS_LIMIT + 1)) > "$work_dir/ack.raw" || fail "cannot read the saved queue"
+(($(stat -c %s "$work_dir/ack.raw") <= IDS_LIMIT)) || fail "queue ID list too large"
+validate_ids persisted "$work_dir/persisted-ids"
+extra=$(missing_ids "$work_dir/persisted-ids" "$work_dir/snapshot-ids") || fail "cannot compare queue IDs"
+[[ -z $extra ]] || fail "the saved queue does not match the snapshot acknowledgement"
 api_queue_ids "$work_dir/api-snapshot-ids"
 log "queue saved: $(grep -c . "$work_dir/persisted-ids" || true) item(s), $(grep -c . "$work_dir/snapshot-ids" || true) waiting"
 

@@ -120,6 +120,14 @@ Everything else waits with the reason *Waiting for a controller restart: new bui
 afterwards* (with a deadline: *running builds may finish until …*), including folder and
 multibranch scans.
 
+## Reading the saved queue
+
+Use `--read-queue 'setpriv --reuid=jenkins --regid=jenkins --clear-groups --reset-env -- /usr/bin/python3 -I -c "$1"'`
+on a host with a Jenkins account. The hook receives the bundled parser as its first argument
+and the bounded snapshot on standard input. It must return only the persisted IDs and exit zero.
+The helper checks uniqueness, numeric format and membership in the acknowledgement. It keeps
+the raw snapshot for recovery. Without this option the parser runs as the helper user.
+
 ## Security notes
 
 - Builds that run on the built-in node can write wherever the controller process can, including
