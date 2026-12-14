@@ -61,6 +61,11 @@
 #                        release it and still fail
 #   --discard-leftover   remove a request left by an earlier run even if it is a hold or has not
 #                        expired yet -- only after someone checked that run's controller and queue
+#   --announce-deadline  add to the drain request when the wait for running builds ends, so that
+#                        the controller shows it in its banner. Needs a plugin version that knows
+#                        this field (README, "Banner") on the running controller: an older one
+#                        rejects the request, the drain is never acknowledged and the run fails
+#                        before the stop
 #   --busy-timeout S     seconds to wait for running builds (default 3600)
 #   --ack-timeout S      seconds to wait for each acknowledgement (default 180)
 #   --start-timeout S    seconds to wait for the new controller after the start hook (default 600)
@@ -100,14 +105,13 @@ usage() { printf '%s: %s\n' "$PROGRAM" "$*" >&2; exit 2; }
 fail() { printf '%s: ERROR: %s\n' "$PROGRAM" "$*" >&2; exit 1; }
 
 url='' request='' read_ack_cmd='' stop_cmd='' start_cmd='' recover_cmd='' idle_cmd=''
-work_dir='' lock_file='' on_missing=hold discard_leftover=0
+work_dir='' lock_file='' on_missing=hold discard_leftover=0 announce_deadline=0
 busy_timeout=3600 ack_timeout=180 start_timeout=600 poll=10
 while (($#)); do
-    if [[ $1 == --discard-leftover ]]; then
-        discard_leftover=1
-        shift
-        continue
-    fi
+    case $1 in
+        --discard-leftover) discard_leftover=1; shift; continue ;;
+        --announce-deadline) announce_deadline=1; shift; continue ;;
+    esac
     (($# >= 2)) || usage "$1 needs a value"
     case $1 in
         --url) url=$2 ;;
@@ -244,10 +248,11 @@ for i in items:
     print(i["id"])' <<< "$json" 2>/dev/null | LC_ALL=C sort > "$1" || fail "queue API answered in an unknown format"
 }
 
+# publish PHASE EXPIRY [DEADLINE]: the optional fourth field is the end of the wait for running builds.
 publish() {
-    local phase=$1 expiry=$2 tmp
+    local phase=$1 expiry=$2 deadline=${3:-} tmp
     tmp=$(mktemp "$request_dir/.request.XXXXXXXX")
-    printf '%s %s %s\n' "$phase" "$request_id" "$expiry" > "$tmp"
+    printf '%s %s %s%s\n' "$phase" "$request_id" "$expiry" "${deadline:+ $deadline}" > "$tmp"
     chmod 0644 "$tmp"
     mv -fT "$tmp" "$request"
     log "request: $phase"
@@ -332,7 +337,7 @@ if [[ -L $request ]]; then
 elif [[ -e $request ]]; then
     [[ -f $request ]] || fail "$request is not a regular file"
     leftover=$(head -c 129 -- "$request")
-    if [[ $leftover =~ ^(drain|quiet|snapshot)\ [0-9a-f-]{36}\ ([0-9]{1,12})$ ]] &&
+    if [[ $leftover =~ ^(drain|quiet|snapshot)\ [0-9a-f-]{36}\ ([0-9]{1,12})(\ [0-9]{1,12})?$ ]] &&
         ((10#${BASH_REMATCH[2]} <= $(date +%s))); then
         log "removing the expired request of an earlier run: $leftover"
     elif ((discard_leftover)); then
@@ -361,9 +366,13 @@ done
 # --- 1. drain: new builds wait, running ones finish ---------------------------------------------
 # If the helper dies without running its traps, drain/quiet/snapshot expire and the plugin
 # releases the queue by itself.
-publish drain $(($(date +%s) + busy_timeout + poll + 2 * ack_timeout + 600))
+now=$(date +%s)
+deadline=''
+((announce_deadline == 0)) || deadline=$((now + busy_timeout))
+publish drain $((now + busy_timeout + poll + 2 * ack_timeout + 600)) $deadline
 wait_ids drain "$work_dir/drain-ids" "$ack_timeout"
 log "new builds wait, running builds may finish (up to ${busy_timeout}s)"
+# Counted from the acknowledgement: the announced deadline is never later than the real one.
 end=$((SECONDS + busy_timeout))
 next_report=$((SECONDS + 300))
 until builds_idle; do

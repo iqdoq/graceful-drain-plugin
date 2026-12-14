@@ -57,6 +57,38 @@ t_normal() {
 }
 check 'restart with running builds' t_normal
 
+# deadline: prints the deadline the drain request announced, nothing without one.
+deadline() { python3 -I -c 'import json, sys
+for e in json.load(open(sys.argv[1])).get("log", []):
+    if e.startswith("deadline "):
+        print(e.split()[1])' "$FAKE_DIR/state.json"; }
+
+t_without_switch_old_plugin() {
+    setup '{"busy_polls": 1, "old_plugin": true}'
+    restart
+    ((status == 0)) && [[ $(state restarted) == true ]] && [[ -z $(deadline) ]]
+}
+check 'without --announce-deadline: restart on a plugin without the deadline field' t_without_switch_old_plugin
+
+t_announce_deadline() {
+    local before after announced
+    setup '{"busy_polls": 1}'
+    before=$(date +%s)
+    restart --announce-deadline
+    after=$(date +%s)
+    announced=$(deadline)
+    ((status == 0)) && [[ $(state restarted) == true ]] && [[ $announced =~ ^[0-9]+$ ]] &&
+        ((announced >= before + 8 && announced <= after + 8))
+}
+check 'with --announce-deadline: the drain request names the end of the wait' t_announce_deadline
+
+t_announce_deadline_old_plugin() {
+    setup '{"old_plugin": true}'
+    restart --announce-deadline
+    ((status == 1)) && ! request_kept && [[ $(state restarted) == null ]]
+}
+check 'with --announce-deadline on a plugin without the field: no stop, queue released' t_announce_deadline_old_plugin
+
 t_own_work_dir_removed() {
     setup
     status=0
@@ -100,6 +132,7 @@ t_leftover_refused() {
         [[ $(state restarted) == null ]] && grep -q 1e0f5c1a "$FAKE_DIR/maintenance/request"
 }
 check 'expired drain request of an earlier run is removed' t_leftover_removed drain 1
+check 'expired drain request with a deadline of an earlier run is removed' t_leftover_removed drain '1 1'
 check 'unexpired drain request of an earlier run: refused' t_leftover_refused drain $(( $(date +%s) + 3600 ))
 check 'hold request of an earlier run: refused' t_leftover_refused hold 0
 check 'hold request of an earlier run with --discard-leftover: removed' t_leftover_removed hold 0 --discard-leftover
