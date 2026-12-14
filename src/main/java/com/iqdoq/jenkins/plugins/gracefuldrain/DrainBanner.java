@@ -9,6 +9,7 @@ import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Locale;
+import jenkins.model.Jenkins;
 import org.kohsuke.accmod.Restricted;
 import org.kohsuke.accmod.restrictions.NoExternalUse;
 
@@ -31,6 +32,11 @@ public final class DrainBanner extends PageDecorator {
     public String getMessage() {
         GracefulDrain.Announcement a = GracefulDrain.announcement();
         if (a == null) return null;
+        GracefulDrain.Pause pause = GracefulDrain.pause();
+        if (pause != null && a.phase().equals("drain"))
+            return Jenkins.get().hasPermission(Jenkins.MANAGE)
+                    ? Messages.Banner_paused(formatDeadline(pause.until()), pause.user())
+                    : Messages.Banner_pausedPublic(formatDeadline(pause.until()));
         Long deadline = a.deadline();
         return switch (a.phase()) {
             case "drain" ->
@@ -40,6 +46,26 @@ public final class DrainBanner extends PageDecorator {
             case "hold" -> a.afterRestart() ? Messages.Banner_hold() : Messages.Banner_restarting();
             default -> Messages.Banner_restarting();
         };
+    }
+
+    public String getActionId() {
+        GracefulDrain.Announcement a = GracefulDrain.announcement();
+        if (GracefulDrain.controller() == null
+                || a == null
+                || !a.phase().equals("drain")
+                || !Jenkins.get().hasPermission(Jenkins.MANAGE)) return null;
+        return a.reason().substring(GracefulDrain.REASON_PREFIX.length());
+    }
+
+    public String getDelayLabel() {
+        GracefulDrain.Announcement a = GracefulDrain.announcement();
+        GracefulDrain.Pause pause = GracefulDrain.pause();
+        Long deadline = a == null ? null : a.deadline();
+        return pause != null && deadline != null && pause.until() >= deadline ? "" : Messages.Banner_delay();
+    }
+
+    public String getResumeLabel() {
+        return GracefulDrain.pause() == null ? "" : Messages.Banner_resume();
     }
 
     /** The quiet-down reason the banner replaces on the page. */

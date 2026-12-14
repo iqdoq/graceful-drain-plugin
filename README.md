@@ -42,7 +42,7 @@ tightened as well and locks such a helper out.
 The helper writes one line, `<phase> <uuid> <expiry-epoch-seconds> [<deadline-epoch-seconds>]`,
 replacing the file atomically (write a temporary file, then rename it). The optional deadline is
 when the helper stops waiting for running builds; the plugin only shows it (see [Banner](#banner)).
-Plugin versions before the banner reject a request with a deadline as invalid, so a helper should
+Plugin versions before 12.vc5a_c1a_78fa_8a_ reject a request with a deadline as invalid, so a helper should
 add it only once every controller it drives has a newer version. The request must be a plain file, not a symbolic link.
 The plugin polls it every two seconds and acknowledges each phase:
 
@@ -119,6 +119,22 @@ aborted at the deadline: the helper then gives up, does not restart, and the ban
 Everything else waits with the reason *Waiting for a controller restart: new builds start
 afterwards* (with a deadline: *running builds may finish until …*), including folder and
 multibranch scans.
+
+## Pausing a drain
+
+Upgrade the plugin before enabling `--allow-pause` on the helper. It implies
+`--announce-deadline` and appends a fifth field, the literal `pause`, to the drain request only.
+Older helpers never enable the controls. With Overall/Manage, use **Delay by 1 h** to let
+new builds start or extend the pause by one hour, up to the original deadline. **Resume**
+immediately blocks new builds again. Running builds can finish. The banner shows the pause
+deadline and, to managers, who paused. Both actions require a POST with Jenkins CSRF protection
+and log the acting account. No action is available during quiet, snapshot or hold.
+
+Before unblocking, the plugin invalidates `<uuid>-drain` and publishes `<uuid>-pause`
+containing `<uuid> <until-epoch-seconds>`. Only a matching, unexpired marker counts.
+On resume or expiry the plugin blocks first, removes the marker and acknowledges drain anew.
+The helper checks the current acknowledgement around the idle check. The original busy
+timeout includes every pause. If it expires the helper abandons the restart.
 
 ## Reading the saved queue
 

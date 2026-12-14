@@ -42,7 +42,7 @@ def save():
 def request():
     if not request_file.is_file() or request_file.is_symlink():
         return None
-    deadline = "" if state.get("old_plugin") else r"(?: ([0-9]+))?"
+    deadline = "" if state.get("old_plugin") else r"(?: ([0-9]+)(?: pause)?)?"
     m = re.fullmatch(r"(drain|quiet|snapshot|hold) ([0-9a-f-]{36}) ([0-9]+)" + deadline + r"\n",
                      request_file.read_text())
     if not m:
@@ -114,6 +114,19 @@ def ack(name):
     if not state.get("running", True) or not req or not name.startswith(req[1] + "-"):
         sys.exit(1)
     suffix = name[len(req[1]) + 1:]
+    if suffix == "pause":
+        pauses = state.get("pauses", [])
+        if not pauses:
+            sys.exit(1)
+        offset = pauses.pop(0)
+        state["log"].append("pause " + str(offset))
+        save()
+        print(req[1], int(__import__("time").time()) + offset)
+        return
+    if suffix == "drain" and state.get("delay_ack", 0):
+        state["delay_ack"] -= 1
+        save()
+        sys.exit(1)
     phases = {"drain": ("drain", "quiet", "snapshot", "hold"), "snapshot": ("snapshot", "hold"),
               "snapshot.xml": ("snapshot", "hold"), "hold": ("hold",)}
     if req[0] not in phases.get(suffix, ()):

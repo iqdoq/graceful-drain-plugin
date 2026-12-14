@@ -26,6 +26,7 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Matcher;
@@ -63,9 +64,9 @@ public final class GracefulDrain {
     static final String REASON_PREFIX = "Graceful drain ";
 
     private static final Pattern FORMAT =
-            Pattern.compile("(drain|quiet|snapshot|hold) ([a-f0-9-]{36}) ([0-9]{1,12})(?: ([0-9]{1,12}))?");
+            Pattern.compile("(drain|quiet|snapshot|hold) ([a-f0-9-]{36}) ([0-9]{1,12})(?: ([0-9]{1,12})( pause)?)?");
     private static final Pattern ACKNOWLEDGEMENT =
-            Pattern.compile("[a-f0-9-]{36}-(drain|snapshot|hold)(\\.xml)?|\\.(ids|queue)-.*\\.tmp");
+            Pattern.compile("[a-f0-9-]{36}-(drain|snapshot|hold|pause)(\\.xml)?|\\.(ids|queue|pause)-.*\\.tmp");
     private static final int MAX_QUEUE_BYTES = 32 * 1024 * 1024;
     private static final int MAX_REQUEST_BYTES = 128;
     private static final Set<PosixFilePermission> OWNER_ONLY = PosixFilePermissions.fromString("rwx------");
@@ -203,7 +204,80 @@ public final class GracefulDrain {
         }
     }
 
-    void synchronize() throws IOException, InterruptedException {
+    record Pause(long until, String user) {}
+
+    private static final AtomicReference<GracefulDrain> CONTROLLER = new AtomicReference<>();
+    private volatile Pause pause;
+    private String pausableRequest;
+
+    static GracefulDrain controller() {
+        return CONTROLLER.get();
+    }
+
+    static Pause pause() {
+        GracefulDrain current = CONTROLLER.get();
+        return current == null ? null : current.pause;
+    }
+
+    synchronized boolean changePause(String id, boolean resume, String user) throws IOException {
+        return changePause(id, resume, user, Instant.now().getEpochSecond());
+    }
+
+    synchronized boolean changePause(String id, boolean resume, String user, long now) throws IOException {
+        if (CONTROLLER.get() != this
+                || lastId == null
+                || !lastId.equals(id)
+                || pausableRequest == null
+                || !pausableRequest.equals(readRequest())
+                || Jenkins.get().isQuietingDown()) return false;
+        Matcher requestFields = FORMAT.matcher(pausableRequest);
+        if (!requestFields.matches()) return false;
+        long limit = Math.min(Long.parseLong(requestFields.group(3)), Long.parseLong(requestFields.group(4)));
+        if (resume) {
+            if (pause == null) return false;
+            endPause();
+        } else {
+            long until = Math.min(limit, Math.max(now, pause == null ? 0 : pause.until()) + 3600);
+            if (until <= now || (pause != null && until <= pause.until())) return false;
+            Path tmp = Files.createTempFile(stateDir, ".pause-", ".tmp");
+            try {
+                Files.writeString(tmp, id + " " + until + "\n");
+                Files.deleteIfExists(stateDir.resolve(id + "-drain"));
+                published = null;
+                // The helper publishes quiet before its final acknowledgement check.
+                // Recheck after invalidation so these transitions cannot both succeed.
+                if (!pausableRequest.equals(readRequest())) return false;
+                Files.move(
+                        tmp,
+                        stateDir.resolve(id + "-pause"),
+                        StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
+            pause = new Pause(until, user);
+            BLOCKING.set(false);
+            Jenkins.get().getQueue().scheduleMaintenance();
+        }
+        LOGGER.log(Level.INFO, "Drain {0}: {1} by {2}", new Object[] {
+            id, resume ? "resumed" : "paused until " + pause.until(), user
+        });
+        return true;
+    }
+
+    private void endPause() throws IOException {
+        BLOCKING.set(true);
+        Files.deleteIfExists(stateDir.resolve(lastId + "-pause"));
+        pause = null;
+    }
+
+    synchronized void synchronize() throws IOException, InterruptedException {
+        synchronize(Instant.now().getEpochSecond());
+    }
+
+    synchronized void synchronize(long now) throws IOException, InterruptedException {
+        // An unreadable or malformed replacement must never extend an existing pause.
+        if (pause != null && now >= pause.until()) endPause();
         String value;
         try {
             value = readRequest();
@@ -229,11 +303,17 @@ public final class GracefulDrain {
                 lastInvalid = null;
                 phase = m.group(1);
                 String id = m.group(2);
-                if (!phase.equals("hold")
-                        && Long.parseLong(m.group(3)) <= Instant.now().getEpochSecond()) {
+                if (!phase.equals("hold") && Long.parseLong(m.group(3)) <= now) {
                     release(j);
                     return;
                 }
+                boolean enabled = phase.equals("drain") && m.group(5) != null;
+                if (pause != null) {
+                    if (enabled && value.equals(pausableRequest) && pause.until() > now) return;
+                    endPause();
+                }
+                CONTROLLER.set(null);
+                pausableRequest = null;
                 if (!id.equals(lastId)) {
                     lastId = id;
                     firstPhase = phase;
@@ -248,6 +328,10 @@ public final class GracefulDrain {
                         REASON_PREFIX + id,
                         deadline == null ? null : Long.valueOf(deadline),
                         firstPhase.equals("hold")));
+                if (enabled && Long.parseLong(deadline) > now) {
+                    pausableRequest = value;
+                    CONTROLLER.set(this);
+                }
                 // Quiet-down only once the helper has seen that nothing runs any more.
                 if (!phase.equals("drain")) {
                     if (ownReason == null && !j.isQuietingDown()) {
@@ -316,6 +400,9 @@ public final class GracefulDrain {
     }
 
     private void release(Jenkins j) {
+        CONTROLLER.set(null);
+        pausableRequest = null;
+        pause = null;
         stopBlocking();
         foreignQuiet = false;
         if (ownReason != null && ownReason.equals(j.getQuietDownReason())) j.doCancelQuietDown();

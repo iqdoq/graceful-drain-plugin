@@ -64,6 +64,8 @@
 #                        release it and still fail
 #   --discard-leftover   remove a request left by an earlier run even if it is a hold or has not
 #                        expired yet -- only after someone checked that run's controller and queue
+#   --allow-pause        enable the pause-aware drain protocol (implies --announce-deadline).
+#                        Upgrade the plugin first. Pauses consume the original busy timeout.
 #   --announce-deadline  add to the drain request when the wait for running builds ends, so that
 #                        the controller shows it in its banner. Needs a plugin version that knows
 #                        this field (README, "Banner") on the running controller: an older one
@@ -110,11 +112,12 @@ fail() { printf '%s: ERROR: %s\n' "$PROGRAM" "$*" >&2; exit 1; }
 # The hook shell expands its own positional arguments.
 # shellcheck disable=SC2016
 url='' request='' read_ack_cmd='' read_queue_cmd='python3 -I -c "$1"' stop_cmd='' start_cmd='' recover_cmd='' idle_cmd=''
-work_dir='' lock_file='' on_missing=hold discard_leftover=0 announce_deadline=0
+work_dir='' lock_file='' on_missing=hold discard_leftover=0 announce_deadline=0 allow_pause=0
 busy_timeout=3600 ack_timeout=180 start_timeout=600 poll=10
 while (($#)); do
     case $1 in
         --discard-leftover) discard_leftover=1; shift; continue ;;
+        --allow-pause) allow_pause=1; announce_deadline=1; shift; continue ;;
         --announce-deadline) announce_deadline=1; shift; continue ;;
     esac
     (($# >= 2)) || usage "$1 needs a value"
@@ -196,8 +199,22 @@ run_hook_timed() {
     timeout --kill-after=2 "$seconds" bash -c "$cmd" "$name" "$@" 9>&-
 }
 
+# Bound each external probe by the original deadline, including retries.
+remaining_budget() {
+    local remaining=$((deadline - $(date +%s)))
+    ((remaining > 0)) || return 1
+    printf '%s' "$remaining"
+}
+
+budget_active=0
 api() {
-    curl --fail --silent --show-error --globoff --proto =https --max-time 15 --netrc-optional \
+    local -a guard=()
+    local seconds
+    if ((budget_active)); then
+        seconds=$(remaining_budget) || return 1
+        guard=(timeout --kill-after=2 "$seconds")
+    fi
+    "${guard[@]}" curl --fail --silent --show-error --globoff --proto =https --max-time 15 --netrc-optional \
         --retry 2 --retry-delay 2 --retry-all-errors "$url/$1"
 }
 
@@ -236,7 +253,13 @@ busy = d["busyExecutors"] != 0 or any(
 sys.exit(1 if busy else 0)' <<< "$json" 2>/dev/null || status=$?
     ((status == 0)) || { ((status == 1)) && return 1; fail "executors not readable"; }
     [[ -n $idle_cmd ]] || return 0
-    run_hook idle-check "$idle_cmd" || status=$?
+    if ((budget_active)); then
+        local seconds
+        seconds=$(remaining_budget) || fail "drain deadline reached"
+        run_hook_timed "$seconds" idle-check "$idle_cmd" || status=$?
+    else
+        run_hook idle-check "$idle_cmd" || status=$?
+    fi
     ((status <= 1)) || fail "idle check failed (exit $status)"
     return "$status"
 }
@@ -347,7 +370,7 @@ if [[ -L $request ]]; then
 elif [[ -e $request ]]; then
     [[ -f $request ]] || fail "$request is not a regular file"
     leftover=$(head -c 129 -- "$request")
-    if [[ $leftover =~ ^(drain|quiet|snapshot)\ [0-9a-f-]{36}\ ([0-9]{1,12})(\ [0-9]{1,12})?$ ]] &&
+    if [[ $leftover =~ ^(drain|quiet|snapshot)\ [0-9a-f-]{36}\ ([0-9]{1,12})(\ [0-9]{1,12}(\ pause)?)?$ ]] &&
         ((10#${BASH_REMATCH[2]} <= $(date +%s))); then
         log "removing the expired request of an earlier run: $leftover"
     elif ((discard_leftover)); then
@@ -379,13 +402,65 @@ done
 now=$(date +%s)
 deadline=''
 ((announce_deadline == 0)) || deadline=$((now + busy_timeout))
-publish drain $((now + busy_timeout + poll + 2 * ack_timeout + 600)) $deadline
-wait_ids drain "$work_dir/drain-ids" "$ack_timeout"
-log "new builds wait, running builds may finish (up to ${busy_timeout}s)"
-# Counted from the acknowledgement: the announced deadline is never later than the real one.
-end=$((SECONDS + busy_timeout))
+# The plugin invalidates the drain acknowledgement before letting builds through.
+# Never reuse a previous read. Even an expired marker needs a new acknowledgement.
+drain_probe() {
+    local seconds
+    seconds=$(remaining_budget) || return 2
+    if ((seconds > ack_timeout)); then seconds=$ack_timeout; fi
+    if ((ack_due > 0 && SECONDS + seconds > ack_due)); then
+        seconds=$((ack_due - SECONDS))
+        ((seconds > 0)) || return 2
+    fi
+    run_hook_timed "$seconds" read-ack "$read_ack_cmd" "$request_id-$1"
+}
+
+drain_ready() {
+    local status marker until
+    ((allow_pause)) || return 0
+    drain_probe pause |
+        head -c 129 > "$work_dir/pause.raw" && status=0 || status=$?
+    if ((status == 0)); then
+        marker=$(cat "$work_dir/pause.raw")
+        [[ $marker =~ ^([a-f0-9-]{36})\ ([0-9]{1,12})$ ]] || fail "invalid pause marker"
+        until=$((10#${BASH_REMATCH[2]}))
+        if [[ ${BASH_REMATCH[1]} == "$request_id" ]] && ((until > $(date +%s))); then
+            ack_due=0
+            return 1
+        fi
+    elif ((status != 1)); then
+        fail "cannot read pause marker"
+    fi
+    drain_probe drain |
+        head -c $((IDS_LIMIT + 1)) > "$work_dir/ack.raw" && status=0 || status=$?
+    if ((status == 1)); then
+        if ((ack_due == 0)); then ack_due=$((SECONDS + ack_timeout)); fi
+        ((SECONDS < ack_due)) || fail "no fresh drain acknowledgement"
+        return 1
+    fi
+    ((ack_due == 0 || SECONDS < ack_due)) || fail "late drain acknowledgement"
+    ack_due=0
+    ((status == 0 && $(stat -c %s "$work_dir/ack.raw") <= IDS_LIMIT)) || fail "cannot read drain acknowledgement"
+    validate_ids drain "$work_dir/drain-ids"
+}
+
+if ((allow_pause)); then
+    ack_due=$((SECONDS + ack_timeout))
+    budget_active=1
+    publish drain $((now + busy_timeout + poll + 2 * ack_timeout + 600)) "$deadline pause"
+    end=$((SECONDS + busy_timeout))
+else
+    publish drain $((now + busy_timeout + poll + 2 * ack_timeout + 600)) $deadline
+    wait_ids drain "$work_dir/drain-ids" "$ack_timeout"
+    end=$((SECONDS + busy_timeout))
+fi
+log "waiting for drain and running builds (up to ${busy_timeout}s)"
 next_report=$((SECONDS + 300))
-until builds_idle; do
+while :; do
+    if drain_ready && builds_idle && drain_ready; then
+        ((allow_pause == 0 || $(date +%s) < deadline)) || fail "drain deadline reached"
+        break
+    fi
     q=$(quiet_state) || fail "quiet-down state not readable"
     [[ $q == free ]] || fail "quiet-down changed during the drain ($q)"
     ((SECONDS < end)) || fail "builds still running after ${busy_timeout}s; the next run tries again"
@@ -393,13 +468,21 @@ until builds_idle; do
         log "builds still running, $(((end - SECONDS + 59) / 60)) minutes left"
         next_report=$((SECONDS + 300))
     fi
-    sleep "$poll"
+    if ((allow_pause && ack_due > 0 && poll > 2)); then
+        sleep 2
+    elif ((allow_pause && SECONDS + poll > end)); then
+        sleep "$((end - SECONDS))"
+    else
+        sleep "$poll"
+    fi
 done
+budget_active=0
 log "no builds running"
 
 # --- 2. quiet, snapshot, hold -----------------------------------------------------------------
 expiry=$(($(date +%s) + 4 * ack_timeout + 600))
 publish quiet "$expiry"
+drain_ready || fail "drain changed while entering quiet-down"
 wait_quiet own "$ack_timeout"
 builds_idle || fail "a build started again during quiet-down"
 

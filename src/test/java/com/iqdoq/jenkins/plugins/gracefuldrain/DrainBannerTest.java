@@ -4,17 +4,21 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import hudson.Functions;
 import hudson.model.FreeStyleProject;
 import hudson.model.Queue;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.Locale;
 import java.util.UUID;
+import jenkins.model.Jenkins;
+import org.htmlunit.HttpMethod;
 import org.htmlunit.WebRequest;
 import org.htmlunit.html.DomElement;
 import org.htmlunit.html.HtmlPage;
@@ -23,6 +27,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.jvnet.hudson.test.JenkinsRule;
+import org.jvnet.hudson.test.MockAuthorizationStrategy;
 import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
 import org.jvnet.localizer.LocaleProvider;
 
@@ -151,5 +156,92 @@ class DrainBannerTest {
         assertFalse(GracefulDrain.isBlocking());
         assertEquals("maintenance by hand", banner());
         j.jenkins.doCancelQuietDown();
+    }
+
+    @Test
+    void pauseIsBoundedAndReissuesDrain() throws Exception {
+        long now = Instant.now().getEpochSecond();
+        long limit = now + 6000;
+        write("drain " + id + " " + (limit + 600) + " " + limit + " pause");
+        Path ack = tmp.resolve("state").resolve(id + "-drain");
+        assertTrue(Files.exists(ack));
+        assertEquals(id, new DrainBanner().getActionId());
+        assertFalse(drain.changePause("another", false, "operator", now));
+        assertTrue(drain.changePause(id, false, "operator", now));
+        assertFalse(Files.exists(ack));
+        assertEquals(now + 3600, GracefulDrain.pause().until());
+        assertTrue(banner("de").contains("operator"));
+        assertTrue(banner("de").contains("Wieder aufnehmen"));
+        j.buildAndAssertSuccess(j.createFreeStyleProject("urgent"));
+        assertTrue(drain.changePause(id, false, "operator", now + 1));
+        assertEquals(limit, GracefulDrain.pause().until());
+        assertFalse(drain.changePause(id, false, "operator", now + 2));
+        drain.synchronize(limit);
+        assertTrue(GracefulDrain.isBlocking());
+        assertTrue(Files.exists(ack));
+        assertNull(GracefulDrain.pause());
+        assertNull(new DrainBanner().getActionId());
+    }
+
+    @Test
+    void resumeAndStalePost() throws Exception {
+        write("drain " + id + " " + expiry + " " + expiry + " pause");
+        assertTrue(drain.changePause(id, false, "operator"));
+        assertTrue(drain.changePause(id, true, "operator"));
+        assertTrue(GracefulDrain.isBlocking());
+        FreeStyleProject waiting = j.createFreeStyleProject("deferred");
+        assertNotNull(waiting.scheduleBuild2(0));
+        j.jenkins.getQueue().maintain();
+        assertNotNull(j.jenkins.getQueue().getItem(waiting));
+        Files.writeString(request, "hold " + id + " 0");
+        assertFalse(drain.changePause(id, false, "operator"));
+        drain.synchronize();
+        assertNull(new DrainBanner().getActionId());
+        assertTrue(GracefulDrain.isBlocking());
+    }
+
+    @Test
+    void requiresManageAndCrumb() throws Exception {
+        j.jenkins.setSecurityRealm(j.createDummySecurityRealm());
+        j.jenkins.setAuthorizationStrategy(new MockAuthorizationStrategy()
+                .grant(Jenkins.READ)
+                .everywhere()
+                .toEveryone()
+                .grant(Jenkins.ADMINISTER)
+                .everywhere()
+                .to("operator"));
+        write("drain " + id + " " + expiry + " " + expiry + " pause");
+        var url = URI.create(j.getURL() + "graceful-drain/change?id=" + id + "&operation=delay")
+                .toURL();
+        try (JenkinsRule.WebClient wc = j.createWebClient().withThrowExceptionOnFailingStatusCode(false)) {
+            assertFalse(banner("de").contains("verschieben"));
+            assertEquals(
+                    403,
+                    wc.loadWebResponse(wc.addCrumb(new WebRequest(url, HttpMethod.POST)))
+                            .getStatusCode());
+            wc.login("operator");
+            assertEquals(405, wc.loadWebResponse(new WebRequest(url)).getStatusCode());
+            assertEquals(
+                    403,
+                    wc.loadWebResponse(new WebRequest(url, HttpMethod.POST)).getStatusCode());
+            assertTrue(GracefulDrain.isBlocking());
+            assertEquals(
+                    204,
+                    wc.loadWebResponse(wc.addCrumb(new WebRequest(url, HttpMethod.POST)))
+                            .getStatusCode());
+            assertFalse(banner("de").contains("operator"));
+            assertTrue(banner("de").contains("pausiert bis"));
+            assertFalse(GracefulDrain.isBlocking());
+        }
+    }
+
+    @Test
+    void malformedRequestDoesNotExtendPause() throws Exception {
+        write("drain " + id + " " + expiry + " " + expiry + " pause");
+        assertTrue(drain.changePause(id, false, "operator"));
+        Files.writeString(request, "invalid");
+        assertThrows(IOException.class, () -> drain.synchronize(expiry));
+        assertNull(GracefulDrain.pause());
+        assertTrue(GracefulDrain.isBlocking());
     }
 }
