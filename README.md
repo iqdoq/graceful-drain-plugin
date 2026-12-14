@@ -61,6 +61,31 @@ A typical helper: write `drain`, wait for its acknowledgement, wait until no bui
 `quiet`, wait for the reason, write `snapshot`, stop the controller, update it, write `hold` before
 the start, wait for `<uuid>-hold`, check the queue, remove the request.
 
+[`contrib/graceful-drain-restart`](contrib/graceful-drain-restart) is such a helper for Linux hosts
+(bash, curl, flock, python3). It runs the whole protocol and takes only the host-specific steps as
+commands: stopping and starting the controller and reading an acknowledgement from `stateDir`,
+optionally recovering the previous controller and an extra idle check. It writes `hold` before the
+stop, so whatever controller starts next keeps the queue blocked until the queue is compared. A
+failure before the stop releases the queue. After the stop the `hold` stays until someone checks the
+controller, unless a recover hook brings the previous controller back and its queue is complete;
+the next run refuses to start while a `hold` is left. Killed without a chance to clean up between
+writing `hold` and the stop, it leaves the running controller blocked until the request is removed
+by hand. Distinct exit codes tell a retryable failure from one that needs a person.
+
+```
+graceful-drain-restart --url https://jenkins.example.com --request /srv/jenkins/maintenance/request \
+  --read-ack 'docker compose exec -T jenkins sh -c '\''f=/var/jenkins_home/graceful-drain/$1;
+      test -e "$f" || exit 1; test -f "$f" -a ! -L "$f" && cat -- "$f" || exit 3'\'' sh "$1"' \
+  --stop 'docker compose stop -t 300 jenkins' --start './start-and-wait-until-up' \
+  --recover './start-previous-image-and-wait-until-up'
+```
+
+Its header documents every option, what the hooks must guarantee, the exit codes and what is left
+behind when a step fails. Both the running and the new controller need the plugin configured;
+introducing or removing it is up to the caller. Copy the file from the repository at a release tag
+(it is not a release asset) and pin its checksum; `contrib/test/run` tests it against a stand-in
+controller (CI job `Host helper`).
+
 ### What still runs during a drain
 
 - sub-tasks of a running build (`node` blocks, matrix configurations);

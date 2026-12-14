@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Stand-in for a controller with graceful-drain, for the tests of graceful-drain-restart.
+
+Called as curl (through a symlink named curl on PATH) and by the hooks:
+  fake-jenkins ack NAME | stop | start | recover | idle-check
+State lives in $FAKE_DIR/state.json; the request file is $FAKE_DIR/maintenance/request.
+Settings in state.json, written by the test:
+  busy_polls     executor checks that still report a running build (default 0)
+  manual         quiet-down set by hand
+  stale_polls    checks that still report the quiet-down of an earlier request
+  no_ack         acknowledgement suffix that never appears (drain, snapshot, hold, hold-after)
+  bad_ack        acknowledgement suffix whose content is invalid
+  lose_item      a queue item is lost across the restart
+  rebusy         a build starts once quiet-down is set
+  starting_polls API calls after the start that fail while Jenkins initialises; until then
+                 the stopped controller's acknowledgements are still in stateDir
+  huge_ack       acknowledgement suffix that is larger than any limit
+  xml_doctype    snapshot.xml carries a DOCTYPE
+  xml_extra      snapshot.xml holds an item the snapshot acknowledgement does not list
+  api_hide       after the restart the API no longer shows the first item, the acknowledgements do
+  fail_stop, fail_start, fail_recover
+"""
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+base = Path(os.environ["FAKE_DIR"])
+state_file = base / "state.json"
+request_file = base / "maintenance" / "request"
+state = json.loads(state_file.read_text())
+state.setdefault("log", [])
+
+
+def save():
+    state_file.write_text(json.dumps(state))
+
+
+def request():
+    if not request_file.is_file() or request_file.is_symlink():
+        return None
+    m = re.fullmatch(r"(drain|quiet|snapshot|hold) ([0-9a-f-]{36}) ([0-9]+)\n", request_file.read_text())
+    return m.groups() if m else ("invalid", "", "")
+
+
+def queue():
+    return state.get("queue_after" if state.get("restarted") else "queue", [])
+
+
+def curl(args):
+    url = args[-1]
+    if not state.get("running", True):
+        sys.stderr.write("curl: (7) Failed to connect\n")
+        sys.exit(7)
+    if state.get("restarted") and state.get("starting_polls", 0) > 0:
+        state["starting_polls"] -= 1
+        if state["starting_polls"] == 0:
+            state["initialised"] = True
+        save()
+        sys.stderr.write("curl: (22) The requested URL returned error: 503\n")
+        sys.exit(22)
+    path = url.split("?", 1)[0]
+    req = request()
+    if path.endswith("/computer/api/json"):
+        path = "computer/api/json"
+    elif path.endswith("/queue/api/json"):
+        path = "queue/api/json"
+    elif path.endswith("/api/json"):
+        path = "api/json"
+    if path == "api/json":
+        if state.get("manual"):
+            out = {"quietingDown": True, "quietDownReason": "maintenance by hand"}
+        elif state.get("stale_polls", 0) > 0:
+            state["stale_polls"] -= 1
+            out = {"quietingDown": True, "quietDownReason": "Graceful drain 00000000-0000-4000-8000-000000000000"}
+        elif req and req[0] in ("quiet", "snapshot", "hold"):
+            out = {"quietingDown": True, "quietDownReason": "Graceful drain " + req[1]}
+        else:
+            out = {"quietingDown": False, "quietDownReason": None}
+    elif path == "computer/api/json":
+        busy = state.get("busy_polls", 0) > 0
+        if busy:
+            state["busy_polls"] -= 1
+        if state.get("rebusy") and req and req[0] == "quiet":
+            busy = True
+        out = {"busyExecutors": 0, "computer": [
+            {"executors": [{"idle": True}], "oneOffExecutors": [{"idle": not busy}] if busy else []}]}
+    elif path == "queue/api/json":
+        ids = queue()
+        if state.get("restarted") and state.get("api_hide"):
+            ids = ids[1:]
+        out = {"items": [{"id": i} for i in ids]}
+    else:
+        sys.exit(22)
+    state["log"].append("GET " + path)
+    save()
+    print(json.dumps(out))
+
+
+def ack(name):
+    req = request()
+    if not state.get("running", True) or not req or not name.startswith(req[1] + "-"):
+        sys.exit(1)
+    suffix = name[len(req[1]) + 1:]
+    phases = {"drain": ("drain", "quiet", "snapshot", "hold"), "snapshot": ("snapshot", "hold"),
+              "snapshot.xml": ("snapshot", "hold"), "hold": ("hold",)}
+    if req[0] not in phases.get(suffix, ()):
+        sys.exit(1)
+    if state.get("manual"):
+        sys.exit(1)
+    key = "hold-after" if suffix == "hold" and state.get("restarted") else suffix
+    if state.get("no_ack") == key:
+        sys.exit(1)
+    if state.get("bad_ack") == key:
+        print("not-a-number")
+        return
+    if state.get("huge_ack") == key:
+        sys.stdout.write("1\n" * (20 * 1024 * 1024))
+        return
+    # Until the new controller has initialised, stateDir still holds the old acknowledgements.
+    after = state.get("restarted") and state.get("initialised", True)
+    ids = queue() if suffix == "hold" and after else state["queue"]
+    if suffix == "snapshot.xml":
+        xml_ids = ids + [99] if state.get("xml_extra") else ids
+        items = "".join(f"<hudson.model.Queue_-WaitingItem><id>{i}</id></hudson.model.Queue_-WaitingItem>" for i in xml_ids)
+        doctype = '<!DOCTYPE q [<!ENTITY x "1">]>' if state.get("xml_doctype") else ""
+        print(f"{doctype}<hudson.model.Queue_-State><items>{items}</items></hudson.model.Queue_-State>")
+    else:
+        print("\n".join(str(i) for i in ids))
+
+
+def hook(name):
+    state["log"].append(name)
+    if state.get("fail_" + name):
+        save()
+        sys.exit(1)
+    if name == "stop":
+        state["running"] = False
+    elif name in ("start", "recover"):
+        req = request()
+        if not req or req[0] != "hold":
+            state["log"].append("start-without-hold")
+        state["running"] = True
+        state["restarted"] = True
+        state["initialised"] = not state.get("starting_polls")
+        if state.get("lose_item"):
+            state["queue_after"] = state["queue"][1:]
+        else:
+            state["queue_after"] = list(state["queue"])
+    save()
+
+
+if Path(sys.argv[0]).name == "curl":
+    curl(sys.argv[1:])
+elif sys.argv[1] == "ack":
+    ack(sys.argv[2])
+elif sys.argv[1] == "idle-check":
+    sys.exit(0)
+else:
+    hook(sys.argv[1])
