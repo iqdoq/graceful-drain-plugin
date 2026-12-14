@@ -1,0 +1,8 @@
+<?jelly escape-by-default='true'?>
+<j:jelly xmlns:j="jelly:core" xmlns:st="jelly:stapler">
+  <j:set var="gracefulDrainMessage" value="${it.message}"/>
+  <j:if test="${gracefulDrainMessage != null}">
+    <meta name="graceful-drain-message" content="${gracefulDrainMessage}" data-reason="${it.reason}"/>
+    <st:adjunct includes="com.iqdoq.jenkins.plugins.gracefuldrain.DrainBanner.banner"/>
+  </j:if>
+</j:jelly>

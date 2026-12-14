@@ -66,6 +66,7 @@ class HoldAcrossRestartTest {
             await(state.resolve(id + "-hold"), true);
             assertTrue(j.jenkins.isQuietingDown());
             assertNull(waiting.getLastBuild());
+            assertEquals(Messages.Banner_restarting(), new DrainBanner().getMessage());
             // Marks the acknowledgement of this run; the next run must delete and rewrite it.
             Files.writeString(state.resolve(id + "-hold"), "stale\n");
         });
@@ -78,6 +79,7 @@ class HoldAcrossRestartTest {
             Thread.sleep(3000);
             assertNull(waiting.getLastBuild());
             assertNotNull(j.jenkins.getQueue().getItem(waiting));
+            assertEquals(Messages.Banner_hold(), new DrainBanner().getMessage());
 
             Files.delete(request);
             await(state.resolve(id + "-hold"), false);

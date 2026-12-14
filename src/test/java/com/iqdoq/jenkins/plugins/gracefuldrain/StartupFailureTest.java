@@ -63,6 +63,14 @@ class StartupFailureTest {
     }
 
     @Test
+    void invalidDeadlineStopsStartup() throws Exception {
+        Path request = tmp.resolve("request");
+        Files.writeString(request, "hold 00000000-0000-4000-8000-000000000000 0 soon\n");
+        configure(request);
+        assertStartFails("Invalid graceful drain request");
+    }
+
+    @Test
     void oversizedRequestStopsStartup() throws Exception {
         Path request = tmp.resolve("request");
         Files.writeString(request, "hold " + "0".repeat(200) + "\n");

@@ -39,8 +39,11 @@ so an acknowledgement always belongs to the running controller. A helper that re
 outside must run as the controller's user or as root; a directory shared through a group is
 tightened as well and locks such a helper out.
 
-The helper writes one line, `<phase> <uuid> <expiry-epoch-seconds>`, replacing the file atomically
-(write a temporary file, then rename it). The request must be a plain file, not a symbolic link.
+The helper writes one line, `<phase> <uuid> <expiry-epoch-seconds> [<deadline-epoch-seconds>]`,
+replacing the file atomically (write a temporary file, then rename it). The optional deadline is
+when the helper stops waiting for running builds; the plugin only shows it (see [Banner](#banner)).
+Plugin versions before the banner reject a request with a deadline as invalid, so a helper should
+add it only once every controller it drives has a newer version. The request must be a plain file, not a symbolic link.
 The plugin polls it every two seconds and acknowledges each phase:
 
 | Phase | Effect | Acknowledgement |
@@ -86,6 +89,26 @@ introducing or removing it is up to the caller. Copy the file from the repositor
 (it is not a release asset) and pin its checksum; `contrib/test/run` tests it against a stand-in
 controller (CI job `Host helper`).
 
+### Banner
+
+While a request is in force, every page shows a banner for every user, in the browser's language
+(English, German):
+
+| Phase | Banner |
+|---|---|
+| `drain` | a restart is pending, new builds wait, running builds may finish until the deadline (without one: first), then Jenkins prepares for shutdown and restarts within a few minutes |
+| `quiet`, `snapshot` | Jenkins is restarting now |
+| `hold` | on the controller that saw the request first as `hold` (the new one): the restart is complete, new builds start once the queue has been checked; on the old controller, which gets `hold` before its stop: restarting now |
+
+From `quiet` on, the page shows the banner in place of the quiet-down reason `Graceful drain <uuid>`;
+the API still reports that reason. The deadline is shown in the controller's time zone, named,
+with the date if it is not today; the same text is the reason of a waiting queue item. A quiet-down
+set by hand keeps its own banner. The page needs JavaScript for the banner. Running builds are not
+aborted at the deadline: the helper then gives up, does not restart, and the banner disappears.
+
+`contrib/graceful-drain-restart --announce-deadline` writes the deadline (start of the drain plus
+`--busy-timeout`); without the option it writes the three fields older plugin versions accept.
+
 ### What still runs during a drain
 
 - sub-tasks of a running build (`node` blocks, matrix configurations);
@@ -94,7 +117,8 @@ controller (CI job `Host helper`).
   downstream build triggered with `wait: false` by a build that has since finished waits.
 
 Everything else waits with the reason *Waiting for a controller restart: new builds start
-afterwards*, including folder and multibranch scans.
+afterwards* (with a deadline: *running builds may finish until …*), including folder and
+multibranch scans.
 
 ## Security notes
 
@@ -104,6 +128,8 @@ afterwards*, including folder and multibranch scans.
   built-in node no executors.
 - A running build can trigger any number of downstream builds, deep or wide, and so stretch a
   drain; the helper's own timeout bounds it.
+- The banner is shown to everyone who can open a page, the login page included, so visitors who
+  are not logged in see from `drain` on that a restart is pending and its deadline.
 - Whoever can write the request file can stop new builds and, with an invalid request, prevent the
   controller from starting. Only the helper should be able to write it.
 

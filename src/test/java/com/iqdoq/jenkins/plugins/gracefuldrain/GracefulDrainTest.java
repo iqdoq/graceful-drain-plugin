@@ -241,6 +241,17 @@ class GracefulDrainTest {
     }
 
     @Test
+    void invalidDeadlineFailsClosed() throws Exception {
+        long expiry = Instant.now().getEpochSecond() + 3600;
+        requestPhase("drain");
+        for (String rest : new String[] {" abc", " 1234567890123", " 1 2", "  1", " -1"}) {
+            Files.writeString(request, "drain " + id + " " + expiry + rest + "\n");
+            assertThrows(IOException.class, drain::synchronize, rest);
+            assertTrue(GracefulDrain.isBlocking(), rest);
+        }
+    }
+
+    @Test
     void invalidRequestFailsClosed() throws Exception {
         requestPhase("drain");
         Files.writeString(request, "drain not-a-uuid 1\n");

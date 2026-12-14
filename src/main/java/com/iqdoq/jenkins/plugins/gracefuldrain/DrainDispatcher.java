@@ -25,7 +25,11 @@ public final class DrainDispatcher extends QueueTaskDispatcher {
     static final CauseOfBlockage BLOCKED = new CauseOfBlockage() {
         @Override
         public String getShortDescription() {
-            return "Waiting for a controller restart: new builds start afterwards";
+            GracefulDrain.Announcement a = GracefulDrain.announcement();
+            Long deadline = a == null || !a.phase().equals("drain") ? null : a.deadline();
+            return deadline == null
+                    ? Messages.Queue_blocked()
+                    : Messages.Queue_blockedUntil(DrainBanner.formatDeadline(deadline));
         }
     };
 
