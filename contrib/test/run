@@ -229,6 +229,48 @@ t_api_only() {
 }
 check 'item missing only in the API (acknowledgement looks complete): queue stays held' t_api_only
 
+t_queue_hook() {
+    setup
+    # shellcheck disable=SC2016
+    restart --read-queue 'touch "$FAKE_DIR/parsed" && python3 -I -c "$1"'
+    ((status == 0)) && [[ -f $FAKE_DIR/parsed && -s $FAKE_DIR/work/snapshot.xml ]] &&
+        diff -u <(printf '11\n12\n13\n') "$FAKE_DIR/work/persisted-ids"
+}
+check 'queue hook parses the retained snapshot' t_queue_hook
+
+t_queue_rejected() {
+    setup "$1"
+    restart --read-queue "$2"
+    ((status == 1)) && ! request_kept && ! logged stop
+}
+check 'queue hook errors never fall back' t_queue_rejected '{}' 'exit 7'
+check 'duplicate hook IDs' t_queue_rejected '{}' 'echo 11 11'
+check 'invalid hook IDs' t_queue_rejected '{}' 'echo invalid'
+check 'unacknowledged hook IDs' t_queue_rejected '{}' 'echo 99'
+# shellcheck disable=SC2016
+check 'hook rejects DTD' t_queue_rejected '{"xml_doctype":true}' 'python3 -I -c "$1"'
+
+t_stubborn_hook() {
+    local start=$SECONDS
+    t_queue_rejected '{}' 'trap "" TERM; sleep 30' && ((SECONDS - start < 25))
+}
+check 'queue hook ignoring TERM is killed' t_stubborn_hook
+
+t_queue_uid() {
+    setup
+    export QUEUE_SECRET_SENTINEL=yes
+    # shellcheck disable=SC2016
+    restart --read-queue 'setpriv --reuid=nobody --regid=nogroup --clear-groups --reset-env -- python3 -I -c "
+import os, sys
+assert os.geteuid() == 65534 and not os.getgroups()
+assert \"QUEUE_SECRET_SENTINEL\" not in os.environ
+exec(sys.argv[1])" "$1"'
+    ((status == 0))
+}
+if ((EUID == 0)) && command -v setpriv >/dev/null && getent group nogroup >/dev/null; then
+    check 'queue parser runs without caller privileges or environment' t_queue_uid
+fi
+
 t_xml_extra() {
     setup '{"xml_extra": true}'
     restart
